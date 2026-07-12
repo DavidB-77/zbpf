@@ -1,0 +1,20 @@
+.{
+    .name = .zbpf,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.15.2",
+    .fingerprint = 0xe57b3d310173c548,
+    .dependencies = .{
+        // Standalone pure-Zig crypto (ed25519 / bn254 / poseidon / secp / hashes).
+        // Local path for M1; future: https://github.com/DavidB-77/zolcrypt
+        .zolcrypt = .{ .path = "../zolcrypt" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "LICENSE",
+        "NOTICE",
+        "README.md",
+    },
+}

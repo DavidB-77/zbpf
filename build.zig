@@ -1,0 +1,64 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // ── Dependency: zolcrypt (standalone pure-Zig crypto) ────────────────────
+    const zolcrypt_dep = b.dependency("zolcrypt", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zolcrypt_mod = zolcrypt_dep.module("zolcrypt");
+
+    // ── `vex_crypto` compat shim: the crypto surface syscalls.zig imports,
+    //    backed by zolcrypt (+ a vendored BLS12-381 syscall zolcrypt lacks). ──
+    const crypto_shim = b.createModule(.{
+        .root_source_file = b.path("src/crypto/compat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    crypto_shim.addImport("zolcrypt", zolcrypt_mod);
+
+    // ── Public `zbpf` library module ─────────────────────────────────────────
+    const zbpf = b.addModule("zbpf", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    zbpf.addImport("vex_crypto", crypto_shim);
+
+    // ── Tests ────────────────────────────────────────────────────────────────
+    // Each test artifact prints its own pass count. Core-pin the runs with
+    // `nice -n 19 ionice -c3 taskset -c 28-31 zig build test` on shared boxes.
+    const test_step = b.step("test", "Run zbpf KATs (M1: hello_zig.so gate)");
+
+    const TestTarget = struct { name: []const u8, root: []const u8, desc: []const u8 };
+    const targets = [_]TestTarget{
+        .{ .name = "test-hello", .root = "src/test_hello_kat.zig", .desc = "M1 gate: hello_zig.so → r0=0, log, CU==105" },
+    };
+
+    inline for (targets) |t| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(t.root),
+            .target = target,
+            .optimize = optimize,
+        });
+        mod.addImport("vex_crypto", crypto_shim);
+        const art = b.addTest(.{ .name = t.name, .root_module = mod });
+        const run = b.addRunArtifact(art);
+        // Fixture paths are cwd-relative; run from the repo root.
+        run.setCwd(b.path("."));
+        const step = b.step(t.name, t.desc);
+        step.dependOn(&run.step);
+        test_step.dependOn(&run.step);
+    }
+
+    // ── Static library artifact (compile-check of the whole VM graph) ────────
+    const lib = b.addLibrary(.{
+        .name = "zbpf",
+        .root_module = zbpf,
+        .linkage = .static,
+    });
+    b.installArtifact(lib);
+}

@@ -1,0 +1,60 @@
+//! zbpf — a standalone, byte/CU-exact sBPF virtual machine for Zig.
+//!
+//! zbpf loads, verifies, and executes Solana sBPF (`.so`) programs entirely in
+//! Zig, with no dependency on a validator, Bank, AccountsDb, or consensus
+//! machinery — value in, value out. It is extracted from the live Vexor
+//! validator's production VM (byte/CU parity audited against Agave 4.2.0-beta.0)
+//! and re-homed as a redistributable, embedder-facing package.
+//!
+//! Public API (M1):
+//!   • `zbpf.Session` / `zbpf.run` — load → verify → run one instruction,
+//!     reporting r0, program logs, consumed CU, and per-account mutations.
+//!   • `zbpf.AccountSnapshot` / `zbpf.AccountMutation` — the value types.
+//!   • `zbpf.NativeProgramResolver` — pluggable CPI-into-native-program hook
+//!     (default: no native programs).
+//!
+//! The lower-level VM modules (ELF loader, verifier, interpreter, serializer,
+//! memory map, syscall registry, CPI, invoke context, sysvar cache) are exposed
+//! under `zbpf.vm` for advanced embedders (fuzzers, conformance harnesses).
+//!
+//! Tests: each vendored module carries its own KAT suite loaded by dedicated
+//! build steps (see `build.zig`). Do NOT add a blanket `test {}` block here.
+
+const session = @import("session.zig");
+
+// ── High-level API ───────────────────────────────────────────────────────────
+pub const Session = session.Session;
+pub const run = session.run;
+pub const RunOptions = session.RunOptions;
+pub const RunResult = session.RunResult;
+pub const RunError = session.RunError;
+pub const AccountSnapshot = session.AccountSnapshot;
+pub const AccountMutation = session.AccountMutation;
+pub const DEFAULT_COMPUTE_BUDGET = session.DEFAULT_COMPUTE_BUDGET;
+pub const MIN_HEAP_FRAME_BYTES = session.MIN_HEAP_FRAME_BYTES;
+pub const MAX_HEAP_FRAME_BYTES = session.MAX_HEAP_FRAME_BYTES;
+
+// ── Pluggable native-program resolver (CPI) ──────────────────────────────────
+const native_resolver = @import("vm/native_resolver.zig");
+pub const NativeProgramResolver = native_resolver.NativeProgramResolver;
+pub const defaultResolver = native_resolver.defaultResolver;
+
+// ── Lower-level VM surface (advanced embedders) ──────────────────────────────
+pub const vm = struct {
+    pub const elf = @import("vm/elf.zig");
+    pub const memory = @import("vm/memory.zig");
+    pub const verifier = @import("vm/verifier.zig");
+    pub const interpreter = @import("vm/interpreter.zig");
+    pub const serialize = @import("vm/serialize.zig");
+    pub const invoke_ctx = @import("vm/invoke_ctx.zig");
+    pub const sysvar_cache = @import("vm/sysvar_cache.zig");
+    pub const syscalls = @import("vm/syscalls.zig");
+    pub const cpi = @import("vm/cpi.zig");
+    pub const v2_program_cache = @import("vm/v2_program_cache.zig");
+    pub const dispatch_mode = @import("vm/dispatch_mode.zig");
+    pub const trace = @import("vm/trace.zig");
+};
+
+pub const Executable = vm.elf.Executable;
+pub const SysvarCache = vm.sysvar_cache.SysvarCache;
+pub const V2ProgramCache = vm.v2_program_cache.V2ProgramCache;
