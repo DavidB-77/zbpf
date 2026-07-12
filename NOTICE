@@ -1,0 +1,84 @@
+zbpf — a standalone, byte/CU-exact sBPF virtual machine in Zig.
+Copyright (c) 2026 the Vexor authors.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+zbpf is the sBPF execution engine extracted from the live Vexor validator (an
+independent, Zig-native Solana validator). It is the exact VM code that runs in
+production and votes on Solana testnet: ELF loader, bytecode verifier, per-opcode
+interpreter (sBPF v0-v3), input-region serializer, memory map, syscall registry,
+CPI, invoke context / compute meter, and sysvar cache. Its execution and
+compute-unit accounting are gated byte-for-byte against Agave 4.2.0-beta.0 by the
+audit the validator carries.
+
+zbpf is a downstream extraction — the VM modules under `src/vm/` are copied out
+of the validator's `vex_bpf2` module and re-homed here with package-owned
+packaging (a from-scratch session/dispatch API, a pluggable native-program
+resolver, and its own build graph). It is NOT a live shared dependency of the
+validator; the two copies are maintained in parallel.
+
+
+═══════════════════════════════════════════════════════════════════════════════
+Provenance of the VM core (src/vm/)
+═══════════════════════════════════════════════════════════════════════════════
+
+Every module under `src/vm/` is Vexor-authored Zig, written using the projects
+below as REFERENCE IMPLEMENTATIONS and DIFFERENTIAL TEST ORACLES — reading their
+source, reimplementing the behavior in Zig, and verifying bit-for-bit against
+their published vectors and live-cluster behavior. zbpf links NONE of their code.
+
+  - Agave (https://github.com/anza-xyz/agave, Apache-2.0) — the consensus
+    ground truth for serialization, compute-unit metering, CPI semantics, and
+    the loader/verifier byte contract.
+  - Firedancer (https://github.com/firedancer-io/firedancer, Apache-2.0) —
+    differential oracle for the VM (fd_vm) and BPF-loader serialization.
+  - anza-xyz/sbpf and solana-sbpf (Apache-2.0) — the sBPF ISA, memory-map
+    layout, and verifier rules reference.
+  - Syndica's Sig (https://github.com/syndica/sig, Apache-2.0) — Zig-shape
+    reference for the VM and memory map.
+
+The compute-unit numbers zbpf reports are the same the validator reports for
+identical inputs — the interpreter and serializer are byte-copied from the
+production engine.
+
+
+═══════════════════════════════════════════════════════════════════════════════
+Package-owned code (not extracted verbatim)
+═══════════════════════════════════════════════════════════════════════════════
+
+  - src/session.zig — a from-scratch re-derivation of the validator's Bank-free
+    dispatch orchestrator (`v2_dispatch.v2DispatchBpfProgramMetered`), rewritten
+    to use only package-local value types and zbpf's own VM modules, with the
+    validator's Bank/AccountsDb/replay coupling and diagnostic probes removed.
+  - src/vm/native_resolver.zig — a pluggable `NativeProgramResolver` interface
+    that replaces the validator's hard-wired `builtins/` dispatch in `cpi.zig`.
+    The M1 default is a no-native-programs resolver: a CPI into a Solana native
+    program returns a clean `error.UnsupportedProgram` rather than executing.
+    The full native-program set is an optional layer, wired behind this interface
+    in a later milestone.
+  - src/root.zig — the public package root (`zbpf.Session`, `zbpf.run`, value
+    types, the resolver interface, and a lower-level `zbpf.vm` surface).
+
+
+═══════════════════════════════════════════════════════════════════════════════
+Cryptography (via zolcrypt)
+═══════════════════════════════════════════════════════════════════════════════
+
+zbpf's single external dependency is `zolcrypt` — the standalone, FFI-free
+pure-Zig crypto package extracted from the same validator (bn254 / poseidon /
+secp256k1 / ed25519 / hashes). `src/crypto/compat.zig` is a thin shim exposing
+zolcrypt as the `vex_crypto` module the vendored `syscalls.zig` imports.
+
+BLS12-381 is the one crypto surface zolcrypt does not ship (its production
+implementation links the `blst` C library via FFI, and zolcrypt is FFI-free by
+construction). zbpf M1 provides `src/crypto/bls12_381_syscall.zig` as a
+signature-matching STUB that returns "unsupported": the BLS12-381 syscalls are
+gated behind the `enable_bls12_381_syscall` feature, which is inactive under
+zbpf's M1 pre-activation feature set, so this path is never executed. Folding a
+pure-Zig BLS12-381 into zolcrypt is a later-milestone item.
+
+
+"Agave", "Firedancer", "Sig", and "Solana" are trademarks of their respective
+owners. This notice is provided in the spirit of Apache-2.0 attribution for work
+that was reimplemented with the above projects as reference.
+
+Full Apache-2.0 license text: https://www.apache.org/licenses/LICENSE-2.0
