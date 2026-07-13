@@ -6,13 +6,22 @@
 //! does not carry in M1 (zbpf links pure-Zig only; blst is not vendored).
 //!
 //! BLS12-381 is gated behind the `enable_bls12_381_syscall` feature, which is
-//! FALSE under zbpf's M1 pre-activation feature set — so `syscalls.zig`'s BLS
-//! arms are never reached. This stub provides the exact public surface
+//! FALSE under zbpf's default (pre-activation) feature set — so `syscalls.zig`'s
+//! BLS arms are never reached. This stub provides the exact public surface
 //! `syscalls.zig` references (types, size constants, and each op) so the VM
 //! compiles and links, with every operation returning "unsupported" (false).
+//! An embedder that flips `enable_bls12_381_syscall = true` reaches this stub
+//! and gets a clean "unsupported" result, never a wrong answer — the gate is a
+//! documented dead-end until a real implementation lands.
 //!
-//! M2 item: fold a pure-Zig BLS12-381 implementation into `zolcrypt` and
-//! re-point `crypto/compat.zig` at it, replacing this stub.
+//! ── M3 SCOPE NOTE (operator-ratified split) ────────────────────────────────
+//! A pure-Zig BLS12-381 implementation is explicitly OUT of M3 scope. It is a
+//! major standalone crypto initiative (a full field/tower/pairing build,
+//! KAT-gated like the BN254 tower) that belongs in `zolcrypt`, queued as its
+//! own effort — NOT gating zbpf M3. When that lands in `zolcrypt`,
+//! `crypto/compat.zig` re-points at it and this stub is deleted. Until then,
+//! this file stays a clearly-documented gated stub. See README "Scope and
+//! status" and CHANGELOG (M3).
 
 const std = @import("std");
 

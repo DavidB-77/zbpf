@@ -1,0 +1,78 @@
+name: ci
+
+# zbpf CI + anti-drift parity.
+#
+#   • push / pull_request  -> cold `zig build test` (the M3 acceptance gate:
+#     a fresh checkout builds and passes with no manual path setup).
+#   • schedule (daily)     -> re-run the parity harness so drift between the
+#     copy-out vendored VM/builtins and the in-tree Vexor engine is caught on a
+#     cadence rather than discovered by surprise (the copy-out vendoring model's
+#     tripwire; see README "Scope and status" and CHANGELOG M3).
+#
+# Zig is pinned to the same 0.15.2 the repo's `minimum_zig_version` requires and
+# is downloaded directly (no third-party action) so the pin is explicit and the
+# workflow is self-contained.
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  schedule:
+    # 06:17 UTC daily — the scheduled parity/drift run.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+env:
+  ZIG_VERSION: "0.15.2"
+
+jobs:
+  test:
+    name: zig build test (cold clone)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -euo pipefail
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          curl -fsSL "$url" -o zig.tar.xz
+          mkdir -p "$HOME/zig"
+          tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Zig version
+        run: zig version
+
+      - name: Formatting gate
+        run: zig fmt --check .
+
+      - name: Build (compile-check the whole VM graph)
+        run: zig build
+
+      - name: Test (all targets)
+        run: zig build test --summary all
+
+  parity:
+    name: scheduled parity / drift check
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          set -euo pipefail
+          url="https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          curl -fsSL "$url" -o zig.tar.xz
+          mkdir -p "$HOME/zig"
+          tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
+          echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Parity harness (CU + post-state cross-run)
+        run: zig build test-builtins-parity --summary all
+
+      - name: Builtins bridge (real System/ComputeBudget + vendored KATs)
+        run: zig build test-builtins-bridge --summary all
