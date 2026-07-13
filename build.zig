@@ -36,6 +36,8 @@ pub fn build(b: *std.Build) void {
     const TestTarget = struct { name: []const u8, root: []const u8, desc: []const u8 };
     const targets = [_]TestTarget{
         .{ .name = "test-hello", .root = "src/test_hello_kat.zig", .desc = "M1 gate: hello_zig.so → r0=0, log, CU==105" },
+        .{ .name = "test-counter", .root = "src/test_counter_kat.zig", .desc = "M2 gate: counter_zig.so → two-account read/write + stable CU" },
+        .{ .name = "test-cpi-resolver", .root = "src/test_cpi_resolver_kat.zig", .desc = "M2 gate: NativeProgramResolver threaded + swappable (mock vs default)" },
     };
 
     inline for (targets) |t| {

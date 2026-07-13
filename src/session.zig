@@ -35,6 +35,10 @@ const sysvar_cache = @import("vm/sysvar_cache.zig");
 const v2_program_cache = @import("vm/v2_program_cache.zig");
 const dispatch_mode = @import("vm/dispatch_mode.zig");
 const trace = @import("vm/trace.zig");
+const native_resolver = @import("vm/native_resolver.zig");
+
+pub const NativeProgramResolver = native_resolver.NativeProgramResolver;
+pub const defaultResolver = native_resolver.defaultResolver;
 
 pub const Executable = elf.Executable;
 pub const SysvarCache = sysvar_cache.SysvarCache;
@@ -209,6 +213,47 @@ fn accountViewToAccountInput(a: AccountView) serialize.AccountInput {
 
 // ── Options + result ─────────────────────────────────────────────────────────
 
+/// Embedder-facing feature-activation surface (M2).
+///
+/// M1 baked every Agave SIMD gate to its pre-activation value as compile-time
+/// `SIMD_PORT_FORCE_OFF_*` constants (`invoke_ctx.zig`), so an embedder could
+/// not choose an activation posture. `FeatureSet` replaces that with a runtime
+/// config: the DEFAULT (`.{}`) is exactly the M1 pre-activation snapshot (every
+/// gate false, CPI nesting 5), so `zbpf.run(alloc, .{ ... })` with no
+/// `feature_set` behaves identically to M1 — the checked-in CU constants stay
+/// reproducible. An embedder wanting a posture closer to live testnet/mainnet
+/// flips the relevant fields.
+///
+/// Field names mirror the `InvokeContext` gate booleans 1:1; see that struct's
+/// doc comments for the SIMD number and semantics of each.
+pub const FeatureSet = struct {
+    /// SIMD-0257 syscall_param_addr_restrict.
+    syscall_param_addr_restrict: bool = false,
+    /// SIMD-0459 virtual_address_space_adjustments (VASA).
+    vasa: bool = false,
+    /// SIMD-0460 account_data_direct_mapping.
+    direct_mapping: bool = false,
+    /// SIMD-0449 direct_account_pointers_in_program_input.
+    direct_account_pointers: bool = false,
+    /// SIMD-0512 enable_sha512_syscall.
+    sha512_syscall: bool = false,
+    /// SIMD-0284 alt_bn128 little-endian group/compress ops.
+    alt_bn128_little_endian: bool = false,
+    /// SIMD-0302 enable_alt_bn128_g2_syscalls.
+    alt_bn128_g2: bool = false,
+    /// SIMD-0359 poseidon_enforce_padding.
+    poseidon_enforce_padding: bool = false,
+    /// SIMD-0388 enable_bls12_381_syscall (M1 stub — see NOTICE; leave false).
+    enable_bls12_381_syscall: bool = false,
+    /// SIMD-0196 migrate_stake_program_to_core_bpf routing gate.
+    stake_bpf: bool = false,
+    /// SIMD-0128 migrate_address_lookup_table_program_to_core_bpf routing gate.
+    alt_bpf: bool = false,
+    /// SIMD-0268 raise_cpi_nesting_limit_to_8: when true the max instruction
+    /// stack depth is 9, else the pre-activation default of 5.
+    raise_cpi_nesting_limit_to_8: bool = false,
+};
+
 pub const RunOptions = struct {
     program_id: [32]u8,
     elf_bytes: []const u8,
@@ -220,6 +265,13 @@ pub const RunOptions = struct {
     heap_region_bytes: u32 = MAX_HEAP_FRAME_BYTES,
     /// Requested heap for the CU charge (32 KiB default → 0 extra CU).
     requested_heap_bytes: u32 = MIN_HEAP_FRAME_BYTES,
+    /// Feature-activation posture (default = M1 pre-activation snapshot).
+    feature_set: FeatureSet = .{},
+    /// Caller-supplied native-program resolver for CPI into System/Vote/Stake/…
+    /// programs. Default (`null`) = the no-native-programs resolver: a CPI into
+    /// a native program is not routed to any builtin. Supply one to make native
+    /// CPIs dispatchable (e.g. a mock, or a real builtins bridge in M3).
+    native_resolver: ?NativeProgramResolver = null,
 };
 
 pub const RunResult = struct {
@@ -379,10 +431,12 @@ fn dispatchBpf(
     const compute_budget = opts.compute_budget;
     const current_slot = opts.slot;
 
-    // M1 pre-activation: every feature gate is false.
-    const vasa_active = false;
-    const direct_mapping_active = false;
-    const direct_account_pointers_active = false;
+    // Feature-activation posture. Default (opts.feature_set = .{}) is the M1
+    // pre-activation snapshot: every gate false, so behavior/CU are unchanged.
+    const fs = opts.feature_set;
+    const vasa_active = fs.vasa;
+    const direct_mapping_active = fs.direct_mapping;
+    const direct_account_pointers_active = fs.direct_account_pointers;
 
     // ── 1. Resolve + cache the executable (upgrade path unused; slot=0) ──────
     var executable_ptr: *Executable = undefined;
@@ -486,24 +540,34 @@ fn dispatchBpf(
     defer ctx.deinit();
     ctx.mm = @ptrCast(&mm);
     ctx.cpi_syscalls = @ptrCast(&registry);
-    // M1 pre-activation: all SIMD feature gates false.
-    ctx.syscall_param_addr_restrict_active = false;
-    ctx.vasa_active = false;
-    ctx.direct_mapping_active = false;
-    ctx.sha512_syscall_active = false;
-    ctx.alt_bn128_little_endian_active = false;
-    ctx.alt_bn128_g2_active = false;
-    ctx.poseidon_enforce_padding_active = false;
-    ctx.enable_bls12_381_syscall = false;
-    ctx.stake_bpf_active = false;
-    ctx.alt_bpf_active = false;
-    ctx.max_stack_depth = invoke_ctx.MAX_INSTRUCTION_STACK_DEPTH;
-    ctx.direct_account_pointers_active = false;
+    // SIMD feature gates from opts.feature_set (default = M1 pre-activation).
+    ctx.syscall_param_addr_restrict_active = fs.syscall_param_addr_restrict;
+    ctx.vasa_active = fs.vasa;
+    ctx.direct_mapping_active = fs.direct_mapping;
+    ctx.sha512_syscall_active = fs.sha512_syscall;
+    ctx.alt_bn128_little_endian_active = fs.alt_bn128_little_endian;
+    ctx.alt_bn128_g2_active = fs.alt_bn128_g2;
+    ctx.poseidon_enforce_padding_active = fs.poseidon_enforce_padding;
+    ctx.enable_bls12_381_syscall = fs.enable_bls12_381_syscall;
+    ctx.stake_bpf_active = fs.stake_bpf;
+    ctx.alt_bpf_active = fs.alt_bpf;
+    ctx.max_stack_depth = if (fs.raise_cpi_nesting_limit_to_8)
+        invoke_ctx.MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268
+    else
+        invoke_ctx.MAX_INSTRUCTION_STACK_DEPTH;
+    ctx.direct_account_pointers_active = fs.direct_account_pointers;
     ctx.heap_size = opts.requested_heap_bytes;
     {
         const resolver = program_cache.asResolver();
         ctx.cpi_resolver_ctx = resolver.ctx;
         ctx.cpi_resolver_resolve = @ptrCast(resolver.vtable.resolve);
+    }
+    // (M2) Thread the caller-supplied native-program resolver (or the default
+    // no-native-programs resolver) so cpi.zig routes native CPIs through it.
+    {
+        const nr = opts.native_resolver orelse native_resolver.defaultResolver();
+        ctx.native_resolver_ctx = nr.ctx;
+        ctx.native_resolver_vtable = @ptrCast(nr.vtable);
     }
 
     const account_indices = alloc.alloc(u16, snapshots.len) catch return error.OutOfMemory;

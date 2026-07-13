@@ -30,6 +30,7 @@ pub const RunResult = session.RunResult;
 pub const RunError = session.RunError;
 pub const AccountSnapshot = session.AccountSnapshot;
 pub const AccountMutation = session.AccountMutation;
+pub const FeatureSet = session.FeatureSet;
 pub const DEFAULT_COMPUTE_BUDGET = session.DEFAULT_COMPUTE_BUDGET;
 pub const MIN_HEAP_FRAME_BYTES = session.MIN_HEAP_FRAME_BYTES;
 pub const MAX_HEAP_FRAME_BYTES = session.MAX_HEAP_FRAME_BYTES;
@@ -38,6 +39,7 @@ pub const MAX_HEAP_FRAME_BYTES = session.MAX_HEAP_FRAME_BYTES;
 const native_resolver = @import("vm/native_resolver.zig");
 pub const NativeProgramResolver = native_resolver.NativeProgramResolver;
 pub const defaultResolver = native_resolver.defaultResolver;
+pub const ResolverError = native_resolver.ResolverError;
 
 // ── Lower-level VM surface (advanced embedders) ──────────────────────────────
 pub const vm = struct {

@@ -80,62 +80,15 @@ pub const MAX_INSTRUCTION_STACK_DEPTH: u8 = 5; // Agave compute_budget::max_inst
 pub const MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268: u8 = 9;
 pub const MAX_INSTRUCTION_TRACE_LENGTH: usize = 64;
 
-// ── SIMD-0459/0460/0257 port — force-off overrides ────────────────────────────
-// Single source of truth for whether v2_dispatch should honor the per-tx
-// feature_set bits or force them off. PR-1 leaves ALL true so behavior is
-// byte-identical. PR-2 lifts vasa (`SIMD_PORT_FORCE_OFF_VASA = false`), PR-5
-// lifts ADDM, etc. Read at InvokeContext construction time only — the runtime
-// pays no per-tx cost.
-/// PR-5d (SIMD-0459) — re-enabled after caller-index fix in cpi.zig. The
-/// original PR-5b port indexed `acc_region_metas` by txn-level account index,
-/// but the metas are populated in caller-instruction account order at serialize
-/// time (matches Firedancer cpi_common.c:324 `index_in_caller`). PR-5c bisect
-/// proved this caused immediate cascade. PR-5d remaps idx via
-/// `ctx.instruction_stack.current().account_indices` before lookup.
-///
-/// PR-K-isolation (2026-05-17): re-forced to `true` for the VASA wire-up
-/// commit so only SIMD-0460 (VASA) activates at runtime. PR-3.5 lifted
-/// `SIMD_PORT_FORCE_OFF_VASA = false` weeks ago BUT the call site at
-/// replay_stage.zig was passing `.{}` as feature_set, so VASA never engaged.
-/// This commit threads live_feature_set through the call chain. To get clean
-/// attribution if anything regresses, we keep 0459 force-off and lift it in
-/// a follow-up commit after empirical confirmation that 0460 alone is safe.
-pub const SIMD_PORT_FORCE_OFF_SYSCALL_PARAM_ADDR_RESTRICT: bool = true;
-/// PR-3 + PR-3.5 (SIMD-0460) — lifted. Vasa active on testnet since
-/// slot 407,900,256. Serializer MODE 2, byte-pad fix, OOB-handler bridge to
-/// TransactionContext.accounts_resize_delta all live.
-pub const SIMD_PORT_FORCE_OFF_VASA: bool = false;
-/// PR-5h2-revert (SIMD-0257 ADDM) — RE-REVERTED 2026-05-18 ~05:30 MDT.
-///
-/// PR-5h2 successfully wired the vmap direct_mapping path (AccessViolations
-/// 14169 → 5), but parity stayed at 0.39% because HJT-6009 (program owner
-/// `e34d44a45426bd0c`) still diverges under MODE 3 — Vexor's MODE 3
-/// implementation produces different output bytes than cluster's despite
-/// vmap routing being correct. Smoking gun from this session's diagnostic
-/// chain:
-///   - slot 409209118 (anchor+0, matched 100%): 0 HJT writes, 572 System, 571 Vote
-///   - slot 409209132 (anchor+14, first divergent): +7 HJT writes
-/// First diverging slot is the first slot with ANY HJT activity.
-/// tx-results-diff confirmed 597/597 txs agree on outcome at the divergent
-/// slot — divergence is in POST-STATE BYTES, not tx outcomes.
-///
-/// All PR-5h / PR-5h2 plumbing fixes STAY in tree (memory.zig + v2_dispatch.zig).
-/// They're no-ops when force-off=true (config.direct_mapping=false → vmap
-/// resolver path doesn't fire; v2_dispatch loop's MODE 3 branch doesn't fire).
-///
-/// EXPERIMENTAL 2026-05-19: flipped to false at 01:17 MDT, reverted at 01:25
-/// MDT. Empirical result: the validator booted and began receiving shreds
-/// but FAILED to advance past `frozen_set_size=0` for 7 minutes. The
-/// PR-S5-PROBE counter advanced from 1 to 1201 (so the validator was
-/// actively running) yet zero banks were frozen and `pending_chain_count`
-/// stayed at 13. No panics, no AccessViolations, no errors in the log.
-/// Validator appears to silently stall on first-replay-attempt under MODE 3.
-/// Pattern is distinct from the PR-5h2-era 0.39% parity drop (which DID
-/// freeze 1732 slots, just with mismatched bank_hashes). This indicates a
-/// regression specific to MODE 3 + the current PR stack, NOT the
-/// 14169-AV class. Cause unknown; needs investigation BEFORE retry.
-/// See [[project_bpf_cpi_carrier_2026_05_19]] addendum for full details.
-pub const SIMD_PORT_FORCE_OFF_DIRECT_MAPPING: bool = false;
+// ── SIMD feature-gate activation (M2) ─────────────────────────────────────────
+// The gate booleans on `InvokeContext` below (vasa_active, direct_mapping_active,
+// …) are the single read-site the serializer / memory map / syscalls consult.
+// They are set per-run from the embedder-supplied `session.FeatureSet` (default
+// = M1 pre-activation, every gate false). This replaces the M1-era compile-time
+// `SIMD_PORT_FORCE_OFF_*` constants that lived here — activation is now a
+// runtime choice the embedder makes via `RunOptions.feature_set`, not a value
+// baked into the binary. The fields default false so any `InvokeContext.init`
+// caller that does not set them is byte-identical to the pre-activation snapshot.
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Errors
@@ -413,6 +366,19 @@ pub const InvokeContext = struct {
     cpi_syscalls: ?*anyopaque = null,
     cpi_resolver_ctx: ?*anyopaque = null,
     cpi_resolver_resolve: ?*const anyopaque = null,
+
+    /// (M2) Caller-supplied `NativeProgramResolver`, threaded end-to-end so a
+    /// CPI into a native program is served by the embedder's resolver instead
+    /// of a hardwired builtins module. Held opaquely to keep `invoke_ctx` a
+    /// leaf module (`native_resolver.zig` imports `invoke_ctx`, so importing it
+    /// back would cycle); `cpi.zig` reconstructs the concrete
+    /// `native_resolver.NativeProgramResolver` from these two halves. When
+    /// either is null, `cpi.zig` falls back to the default no-native-programs
+    /// resolver — byte-identical to M1's routing.
+    ///   • `native_resolver_ctx`    — the resolver's opaque `self` pointer.
+    ///   • `native_resolver_vtable` — its `*const NativeProgramResolver.VTable`.
+    native_resolver_ctx: ?*anyopaque = null,
+    native_resolver_vtable: ?*const anyopaque = null,
 
     pub fn init(
         alloc: std.mem.Allocator,

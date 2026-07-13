@@ -370,6 +370,20 @@ const BPF_LOADER_V2: Pubkey32 = .{
 const MIGRATE_STAKE_PROGRAM_TO_CORE_BPF: Pubkey32 =
     builtins_mod.decodeBase58Pubkey("6M4oQ6eXneVhtLoiAr4yRYQY43eVLjrKbiDZDJc892yk");
 
+/// (M2) Reconstruct the caller-supplied `NativeProgramResolver` threaded
+/// through `InvokeContext`, or fall back to the default no-native-programs
+/// resolver when the embedder wired none. This is the single seam by which
+/// `handleSolInvokeSigned` decides native-program routing — it consults the
+/// resolver, NOT a hardwired builtins module (the M2 decoupling).
+fn nativeResolver(ctx: *InvokeContext) builtins_mod.NativeProgramResolver {
+    if (ctx.native_resolver_ctx) |c| {
+        if (ctx.native_resolver_vtable) |vt| {
+            return .{ .ctx = c, .vtable = @ptrCast(@alignCast(vt)) };
+        }
+    }
+    return builtins_mod.defaultResolver();
+}
+
 /// All seven builtin program ids (stub-routed to M7_BuiltinNotImplemented).
 pub fn isBuiltin(pid: Pubkey32) bool {
     return std.mem.eql(u8, &pid, &SYSTEM_PROGRAM_ID) or
@@ -911,7 +925,8 @@ pub fn handleSolInvokeSigned(
         }
     }
 
-    if (!route_stake_bpf and !route_alt_bpf and builtins_mod.isBuiltin(&tix.program_id)) {
+    const native = nativeResolver(ctx);
+    if (!route_stake_bpf and !route_alt_bpf and native.isBuiltin(&tix.program_id)) {
         trace("dispatch.builtin pid_first=0x{x}", .{tix.program_id[0]});
         // PR-5af-probe (2026-05-19): Carrier J diagnosis. Log every successful
         // builtin dispatch. Rate-limited threadlocal counter — first 40 only.
@@ -933,7 +948,7 @@ pub fn handleSolInvokeSigned(
                 .{ bn, outer_pid_first, tix.program_id[0], variant_tag, tix.data.len, tix.accounts.len },
             );
         }
-        if (builtins_mod.dispatch(ctx, &tix.program_id, tix.data)) {
+        if (native.dispatch(ctx, &tix.program_id, tix.data)) {
             // success path: inner_r0 stays 0; writeback fires in step 10.
             // PR-5aj-probe (2026-05-20): Carrier J MM-staleness detector.
             // After successful builtin (e.g. System::CreateAccount/Allocate),
@@ -1013,7 +1028,7 @@ pub fn handleSolInvokeSigned(
             // tell System-mis-read (carrier) from a missing-BPF-ELF (e.g. Token,
             // a fixture-resolver gap). isBuiltin should be TRUE for System.
             const rlf_pidhex = std.fmt.bytesToHex(tix.program_id[0..16], .lower);
-            std.log.warn("[V2-CPI-RLF] resolver-miss inner pid={s} accts={d} isBuiltin={}", .{ &rlf_pidhex, tix.accounts.len, builtins_mod.isBuiltin(&tix.program_id) });
+            std.log.warn("[V2-CPI-RLF] resolver-miss inner pid={s} accts={d} isBuiltin={}", .{ &rlf_pidhex, tix.accounts.len, native.isBuiltin(&tix.program_id) });
             dispatch_err = CpiError.M7_RecursiveLoadFailed;
             ctx.pop();
             return dispatch_err.?;
