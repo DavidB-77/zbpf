@@ -42,6 +42,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-cu-regression", .root = "src/test_cu_regression.zig", .desc = "M2 gate: CU-regression snapshot table (exact CU per fixture — drift guard)" },
         .{ .name = "test-malformed-elf", .root = "src/test_malformed_elf.zig", .desc = "M2 gate: malformed ELF (truncated/bad-magic/-machine/-entry/oob-reloc) → clean reject" },
         .{ .name = "test-determinism", .root = "src/test_determinism.zig", .desc = "M2 gate: same inputs → identical result + CU across repeated runs" },
+        .{ .name = "test-builtins-bridge", .root = "src/test_builtins_bridge_kat.zig", .desc = "M3 gate: real builtins bridge — ComputeBudget CPI + System Transfer + vendored builtin KATs" },
+        .{ .name = "test-builtins-parity", .root = "src/test_builtins_parity.zig", .desc = "M3 gate: cross-run parity — exact CU + byte-for-byte post-state vs the in-tree engine reference" },
     };
 
     inline for (targets) |t| {
