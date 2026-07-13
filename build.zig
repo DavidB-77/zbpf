@@ -38,6 +38,10 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-hello", .root = "src/test_hello_kat.zig", .desc = "M1 gate: hello_zig.so → r0=0, log, CU==105" },
         .{ .name = "test-counter", .root = "src/test_counter_kat.zig", .desc = "M2 gate: counter_zig.so → two-account read/write + stable CU" },
         .{ .name = "test-cpi-resolver", .root = "src/test_cpi_resolver_kat.zig", .desc = "M2 gate: NativeProgramResolver threaded + swappable (mock vs default)" },
+        .{ .name = "test-programs", .root = "src/test_programs.zig", .desc = "M2 gate: behavioral KATs for adversarial fixtures (compute/oob/logs/return)" },
+        .{ .name = "test-cu-regression", .root = "src/test_cu_regression.zig", .desc = "M2 gate: CU-regression snapshot table (exact CU per fixture — drift guard)" },
+        .{ .name = "test-malformed-elf", .root = "src/test_malformed_elf.zig", .desc = "M2 gate: malformed ELF (truncated/bad-magic/-machine/-entry/oob-reloc) → clean reject" },
+        .{ .name = "test-determinism", .root = "src/test_determinism.zig", .desc = "M2 gate: same inputs → identical result + CU across repeated runs" },
     };
 
     inline for (targets) |t| {

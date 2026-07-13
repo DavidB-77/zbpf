@@ -1,0 +1,12 @@
+.{
+    .name = .multi_log_zig,
+    .version = "0.1.0",
+    .fingerprint = 0x10af1bea406323c4,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .solana_program_sdk = .{
+            .path = "../../../../zig-solana-sdk-spike/solana-program-sdk-zig",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

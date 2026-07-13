@@ -516,6 +516,15 @@ marked accordingly.
 | `src/test_hello_kat.zig` | 67 | **Package-owned.** The M1 hello known-answer test (see below). |
 | `src/test_counter_kat.zig` | 92 | **Package-owned.** M2 multi-account KAT (`counter_zig.so`: two accounts read+written, byte-exact mutations, stable CU). |
 | `src/test_cpi_resolver_kat.zig` | 129 | **Package-owned.** M2 `NativeProgramResolver` seam KAT (mock-dispatched `sol_invoke_signed` CPI + default-resolver contract). |
+| `src/test_programs.zig` | — | **Package-owned.** Behavioral KATs for the adversarial fixtures: compute scaling, budget exhaustion, OOB memory fault, multi-log ordering, non-zero return propagation. |
+| `src/test_cu_regression.zig` | — | **Package-owned.** The exact-CU snapshot table (one row per fixture/input) — the drift guard. See [TESTING.md](TESTING.md#the-cu-regression-table). |
+| `src/test_malformed_elf.zig` | — | **Package-owned.** Corrupted-ELF rejection KATs (truncated / bad class / bad machine / bad entrypoint / OOB relocation → clean reject, no host crash). |
+| `src/test_determinism.zig` | — | **Package-owned.** Repeatability KATs — identical inputs yield a byte-identical `RunResult` + CU across 5 runs. |
+
+The adversarial fixtures exercised above are compiled sBPF `.so` files under
+`tests/bpf_fixtures/`; their Zig source is under `tests/fixtures_src/<name>/`
+and is rebuilt with the `solana-zig` toolchain (see
+[BUILDING.md](BUILDING.md#2-rebuilding-the-sbpf-test-fixtures)).
 
 **Total: ~13,900 lines of Zig** across `src/`, of which the vendored VM core
 (`src/vm/`, excluding the two package-owned files `native_resolver.zig` and
@@ -535,7 +544,7 @@ multi-account CU parity."** M2 builds on M1 ("load, verify, and run a real
 account of what that does and does not mean.
 
 **What M2 closed (all proven by in-repo gate tests, `zig build test` →
-85/85 tests across 3 targets):**
+221/221 tests across 7 targets):**
 
 - **CPI native-program resolver, threaded end-to-end.** The
   `NativeProgramResolver` vtable is now carried through `InvokeContext`
@@ -579,10 +588,13 @@ account of what that does and does not mean.
   every operation reports "unsupported." Because `enable_bls12_381_syscall`
   defaults `false`, this stub path is never reached — it exists purely so the
   module graph compiles ahead of a real implementation landing in `zolcrypt`.
-- **Three test targets, not a full per-module breakdown.** `zig build test`
-  builds `test-hello`, `test-counter`, and `test-cpi-resolver`; each pulls in
-  every `test` block reachable through `zbpf`'s import graph (85 tests total),
-  but there is not yet a per-module test-target matrix.
+- **Seven test targets, not a full per-module breakdown.** `zig build test`
+  builds `test-hello`, `test-counter`, `test-cpi-resolver`, `test-programs`,
+  `test-cu-regression`, `test-malformed-elf`, and `test-determinism`; each
+  pulls in every `test` block reachable through `zbpf`'s import graph (221
+  tests total), but there is not yet a per-module test-target matrix. See
+  [TESTING.md](TESTING.md) for the full breakdown and the CU-regression
+  deliberate-update-vs-regression workflow.
 
 **Vendoring model — and its drift risk.** `zbpf`'s VM modules are a
 **copy-out extraction**, not a live shared dependency: the code under
@@ -716,24 +728,33 @@ statement.
 
 ## Build and test
 
-Requires **Zig 0.15.2** (`minimum_zig_version` in `build.zig.zon`).
+Requires **Zig 0.15.2** (`minimum_zig_version` in `build.zig.zon`). Full
+detail lives in two dedicated guides:
+
+- **[BUILDING.md](BUILDING.md)** — the host build, core-pinning, and how to
+  rebuild the sBPF fixtures with the `solana-zig` toolchain.
+- **[TESTING.md](TESTING.md)** — every test target, the fixture inventory, the
+  CU-regression table, and the deliberate-update-vs-regression workflow.
 
 ```sh
-zig build test     # runs the M1 hello_zig.so KAT + every module's inline tests
+zig build test     # build + run all 7 test targets (see TESTING.md)
 zig build          # builds the static zbpf library (compile-checks the whole VM graph)
+zig fmt --check .   # formatting gate
 ```
 
 On a shared machine (or any box also running a live validator), core-pin the
-build/test invocation so it doesn't contend with production workloads:
+build/test invocation so it doesn't contend with production workloads — this is
+a standing rule, applied even when the validator is down:
 
 ```sh
 nice -n 19 ionice -c3 taskset -c 28-31 zig build test
 ```
 
-As of this writing, `zig build test` reports:
+As of this writing, `zig build test` reports **`221/221 tests passed`** across
+7 targets:
 
 ```
-Build Summary: 7/7 steps succeeded; 85/85 tests passed
+Build Summary: 15/15 steps succeeded; 221/221 tests passed
 [ZBPF-HELLO-KAT]   sbpf=v0 err=null r0=0 consumed_cu=105 logs=1 muts=0
   program log: Hello world from Zig!
 [ZBPF-COUNTER-KAT] sbpf=v0 err=null r0=0 consumed_cu=153 logs=1 muts=2
@@ -742,9 +763,46 @@ Build Summary: 7/7 steps succeeded; 85/85 tests passed
   program log: cpi_invoke: CPI returned ok
 ```
 
-The three gate targets are `test-hello` (M1 hello KAT), `test-counter` (M2
-multi-account read/write + stable CU), and `test-cpi-resolver` (M2
-`NativeProgramResolver` seam: mock-dispatched CPI + default-resolver contract).
+The seven gate targets:
+
+| Target | Gates |
+|---|---|
+| `test-hello` | M1 hello KAT (`CU==105`). |
+| `test-counter` | M2 multi-account read/write + stable `CU==153`. |
+| `test-cpi-resolver` | M2 `NativeProgramResolver` seam: mock-dispatched CPI + default-resolver contract. |
+| `test-programs` | Behavioral KATs for the adversarial fixtures. |
+| `test-cu-regression` | The exact-CU snapshot table (drift guard). |
+| `test-malformed-elf` | Corrupted-ELF images all rejected cleanly, no host crash. |
+| `test-determinism` | Identical inputs → byte-identical result + CU across 5 runs. |
+
+### CU-regression table (anchors)
+
+Every row is asserted exactly by `test-cu-regression`; any drift trips exactly
+one row. Fault/revert rows report the full budget (`1_400_000`) by validator
+convention.
+
+| Program (inputs) | Expected CU |
+|---|---:|
+| `hello_zig` | 105 |
+| `counter_zig` (`ix=[9]`) | 153 |
+| `cpi_invoke_zig` (mock resolver) | 1122 |
+| `arith_zig` (seed `u64=5`) | 163 |
+| `compute_loop_zig` @ n=100 / 200 / 300 | 734 / 1434 / 2134 |
+| `multi_log_zig` | 414 |
+| `return_nonzero_zig` (`r0=42` revert) | 1 400 000 |
+| `cu_exhaust_zig` (`OutOfCompute`) | 1 400 000 |
+| `oob_zig` (`AccessViolation`) | 1 400 000 |
+
+### Malformed-ELF coverage
+
+`test-malformed-elf` corrupts one field of `hello_zig.so` at a time and proves
+each image is rejected cleanly (a `RunResult` with `dispatch_error` set — never
+a host crash): truncated-below-header, truncated-mid-image, bad identity header
+(`ei_class`), bad `e_machine`, out-of-range `e_entry`, and an out-of-bounds
+relocation `r_offset` (whose bounds check fires *before* the write, so there is
+no wild store). See [TESTING.md](TESTING.md#malformed-elf-coverage) for the
+faithful-to-validator note on why the v0 lenient loader validates identity via
+`ei_class` rather than the 4-byte magic signature.
 
 ## License
 

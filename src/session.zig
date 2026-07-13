@@ -384,6 +384,7 @@ fn runMetered(alloc: std.mem.Allocator, cache: *V2ProgramCache, opts: RunOptions
     var consumed_cu: u64 = 0;
     var dispatch_error: ?[]const u8 = null;
     var sbpf_version: []const u8 = "unknown";
+    var return_code: u64 = 0;
 
     const muts: []AccountMutation = dispatchBpf(
         alloc,
@@ -393,18 +394,21 @@ fn runMetered(alloc: std.mem.Allocator, cache: *V2ProgramCache, opts: RunOptions
         &sysvars,
         &consumed_cu,
         &sbpf_version,
+        &return_code,
     ) catch |e| blk: {
         dispatch_error = @errorName(e);
         break :blk &.{};
     };
 
     // On a clean dispatch the engine returns []mutations and r0==0 (a non-zero
-    // r0 surfaces as RunFailed). On failure the full budget is reported.
+    // r0 surfaces as RunFailed, but its exact value is still propagated into
+    // `return_code` below so embedders can read the program's return code). On
+    // failure the full budget is reported.
     const failed = dispatch_error != null;
     const logs = try g_log_lines.toOwnedSlice(alloc);
 
     return RunResult{
-        .return_code = 0,
+        .return_code = return_code,
         .consumed_cu = consumed_cu,
         .cu_is_full_budget = failed,
         .dispatch_error = dispatch_error,
@@ -423,8 +427,10 @@ fn dispatchBpf(
     sysvars: *const SysvarCache,
     consumed_out: *u64,
     sbpf_version_out: *[]const u8,
+    return_code_out: *u64,
 ) RunError![]AccountMutation {
     consumed_out.* = 0;
+    return_code_out.* = 0;
     const elf_bytes = opts.elf_bytes;
     const ix_data = opts.ix_data;
     const snapshots = opts.accounts;
@@ -611,7 +617,11 @@ fn dispatchBpf(
         return error.RunFailed;
     };
     if (r0_value != 0) {
-        // Program-level revert (non-zero r0). Full budget reported (tx dies here).
+        // Program-level revert (non-zero r0). Full budget reported (tx dies
+        // here), matching the validator's `v2DispatchBpfProgramMetered`; the
+        // exact r0 is surfaced through `return_code` so an embedder can read
+        // the program's return code even on a revert.
+        return_code_out.* = r0_value;
         consumed_out.* = compute_budget;
         return error.RunFailed;
     }

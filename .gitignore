@@ -1,2 +1,4 @@
 .zig-cache/
 zig-out/
+# Fetched dependency cache for the sBPF fixture packages (regenerated on build).
+zig-pkg/
