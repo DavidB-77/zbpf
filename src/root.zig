@@ -41,6 +41,16 @@ pub const NativeProgramResolver = native_resolver.NativeProgramResolver;
 pub const defaultResolver = native_resolver.defaultResolver;
 pub const ResolverError = native_resolver.ResolverError;
 
+// ── The real native-program bridge (M3) ──────────────────────────────────────
+// `builtinsResolver()` wraps Vexor's vendored `builtins/` layer behind the
+// resolver interface. Pass it to `RunOptions.native_resolver` to give CPIs into
+// System / Vote / Stake / Config / ComputeBudget / AddressLookupTable /
+// ZkElGamalProof / FeatureGate their real implementations. The no-native
+// `defaultResolver()` above stays the null-default (fuzzer / non-Solana posture).
+const builtins_resolver = @import("vm/builtins_resolver.zig");
+pub const builtinsResolver = builtins_resolver.builtinsResolver;
+pub const builtinsSelfTest = builtins_resolver.selfTest;
+
 // ── Lower-level VM surface (advanced embedders) ──────────────────────────────
 pub const vm = struct {
     pub const elf = @import("vm/elf.zig");

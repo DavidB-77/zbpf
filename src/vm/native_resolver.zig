@@ -87,9 +87,18 @@ pub const ZK_ELGAMAL_PROOF_PROGRAM_ID: Pubkey32 = decodeBase58Pubkey("ZkE1Gama1P
 
 // ── resolver interface + errors ──────────────────────────────────────────────
 
-/// The single error a native-program dispatch may surface into `cpi.zig`.
-/// The default resolver returns `UnsupportedProgram` for every native program.
-pub const ResolverError = error{UnsupportedProgram};
+/// The errors a native-program dispatch may surface into `cpi.zig`.
+///   • `UnsupportedProgram`   — the resolver does not implement this program id
+///     (the no-native default resolver returns this for every id; a swappable
+///     resolver may return it for ids outside its set).
+///   • `BuiltinExecutionFailed` — (M3) the resolver recognised the program and
+///     ran it, but the builtin itself failed (e.g. a System transfer with
+///     insufficient lamports). The real builtins bridge
+///     (`builtins_resolver.zig`) maps every rich `builtins.BuiltinError` onto
+///     this after logging the specific error name, so `cpi.zig` can tell a
+///     genuine builtin revert apart from an unresolvable program id while the
+///     vtable signature stays small and stable.
+pub const ResolverError = error{ UnsupportedProgram, BuiltinExecutionFailed };
 
 /// Vtable-based native-program resolver, mirroring the shape of
 /// `SyscallRegistry.asTrait()`. Embedders may supply their own implementation
