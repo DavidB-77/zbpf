@@ -719,9 +719,20 @@ fn executeAssignWithSeed(
 // ── Handler: TransferWithSeed (variant 11) ─────────────────────────────────
 // Mirrors system_v2.execTransferWithSeed (fd_system_program.c:634-701).
 // Accounts: from(0), from_base(1), to(2). from must equal
-// SHA256(from_base|from_seed|from_owner|"ProgramDerivedAddress") — note this
-// variant DOES use the PDA marker (matches system_v2 + Agave/FD). from_base
-// must sign.
+// SHA256(from_base|from_seed|from_owner) via Pubkey::create_with_seed — the
+// SAME no-PDA-marker formula as the other 3 with-seed variants (see
+// verifySeedAddress's own carrier #12 doc comment above). Verified directly
+// against agave-4.3.0-alpha.1-src/programs/system/src/system_processor.rs:
+// 270-293 (`transfer_with_seed` calls `Pubkey::create_with_seed(base,
+// from_seed, from_owner)`, unconditionally, no marker) and solana-address
+// 2.6.1's own `Address::create_with_seed` (SHA256(base|seed|owner) — the
+// 21-byte "ProgramDerivedAddress" suffix belongs only to
+// create_program_address/find_program_address, real PDAs, never
+// create_with_seed). Conformance M2 finding #3 (up to 396 fixtures): this
+// handler previously had its own inline SHA256 derivation that appended
+// PDA_MARKER — an incomplete application of carrier #12's fix, which the
+// other 3 with-seed variants already got right via verifySeedAddress.
+// from_base must sign.
 fn executeTransferWithSeed(
     ctx: *InvokeContext,
     from_seed: []const u8,
@@ -742,15 +753,9 @@ fn executeTransferWithSeed(
     // base must sign.
     if (!base.is_signer) return error.M9_System_MissingRequiredSignature;
 
-    // derive address from base + seed + owner + PDA marker (this variant uses it).
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&base.pubkey);
-    hasher.update(from_seed);
-    hasher.update(from_owner);
-    hasher.update(PDA_MARKER);
-    var derived: Pubkey32 = undefined;
-    hasher.final(&derived);
-    if (!std.mem.eql(u8, &derived, &from.pubkey)) return error.M9_System_AddressWithSeedMismatch;
+    // verify derived address (carrier #12 — no PDA marker; same shared helper
+    // the other 3 with-seed variants use, not an independent derivation).
+    try verifySeedAddress(&from.pubkey, &base.pubkey, from_seed, from_owner);
 
     // transfer_verified: from must carry no data, sufficient funds.
     if (!from.is_writable) return error.M9_System_AccountNotWritable;
@@ -1216,4 +1221,101 @@ test "vex-2026-07-16-seedlen-ovf: TransferWithSeed with seed_len=maxInt(u64) rej
     std.mem.writeInt(u64, data[4..12], 100, .little); // lamports
     std.mem.writeInt(u64, data[12..20], std.math.maxInt(u64), .little); // adversarial seed_len
     try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
+}
+
+// ── Conformance M2 finding #3 regression: TransferWithSeed spurious marker ──
+//
+// Root cause: executeTransferWithSeed had its own inline SHA256 derivation
+// that appended PDA_MARKER, while the other 3 with-seed variants correctly
+// use verifySeedAddress (no marker) — an incomplete application of carrier
+// #12's own already-landed fix. Verified against
+// agave-4.3.0-alpha.1-src/programs/system/src/system_processor.rs:270-293
+// (`Pubkey::create_with_seed`, no marker) and solana-address 2.6.1's
+// `Address::create_with_seed`. Fixture example (byte-level verified in
+// RESULTS-M2.md): system/47f0b1b75b42319587ade26c3177bcb924c899b5_533932.fix
+// — expected result=0 (success), pre-fix actual result=26 custom_err=5
+// (Custom(SystemError::AddressWithSeedMismatch)).
+
+/// Test-local re-derivation of the CORRECT (no-marker) address, independent
+/// of verifySeedAddress itself, so this test doesn't just tautologically call
+/// the same helper the fix uses.
+fn deriveWithSeedNoMarker(base: *const Pubkey32, seed: []const u8, owner: *const Pubkey32) Pubkey32 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(base);
+    hasher.update(seed);
+    hasher.update(owner);
+    var out: Pubkey32 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn deriveWithSeedWithMarker(base: *const Pubkey32, seed: []const u8, owner: *const Pubkey32) Pubkey32 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(base);
+    hasher.update(seed);
+    hasher.update(owner);
+    hasher.update(PDA_MARKER);
+    var out: Pubkey32 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+test "M9 system: TransferWithSeed succeeds when `from` = SHA256(base|seed|owner), NO marker (carrier #12 parity)" {
+    const t = std.testing;
+    const base_pk = [_]u8{0x51} ** 32;
+    const from_owner = [_]u8{0x52} ** 32;
+    const seed = "vex-transfer-with-seed-test";
+    const from_pk = deriveWithSeedNoMarker(&base_pk, seed, &from_owner);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = from_pk, .lamports = 1_000_000, .data_len = 0, .owner = from_owner, .is_writable = true, .is_signer = false },
+        .{ .pubkey = base_pk, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+        .{ .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    const lamports: u64 = 250_000;
+    const data = try std.testing.allocator.alloc(u8, 4 + 8 + 8 + seed.len + 32);
+    defer std.testing.allocator.free(data);
+    std.mem.writeInt(u32, data[0..4], 11, .little); // TransferWithSeed
+    std.mem.writeInt(u64, data[4..12], lamports, .little);
+    std.mem.writeInt(u64, data[12..20], seed.len, .little);
+    @memcpy(data[20 .. 20 + seed.len], seed);
+    @memcpy(data[20 + seed.len ..][0..32], &from_owner);
+
+    try execute(h.ctx, data);
+    try t.expectEqual(@as(u64, 1_000_000 - lamports), h.ctx.tx.accounts[0].lamports);
+    try t.expectEqual(@as(u64, lamports), h.ctx.tx.accounts[2].lamports);
+}
+
+test "M9 system: TransferWithSeed rejects the OLD marker-derived address (proves the marker bug is gone)" {
+    const t = std.testing;
+    const base_pk = [_]u8{0x61} ** 32;
+    const from_owner = [_]u8{0x62} ** 32;
+    const seed = "another-seed";
+    // Pre-fix, THIS was the address executeTransferWithSeed's buggy inline
+    // derivation accepted. Post-fix it must be rejected: only the no-marker
+    // address (Pubkey::create_with_seed) is valid.
+    const old_buggy_from_pk = deriveWithSeedWithMarker(&base_pk, seed, &from_owner);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = old_buggy_from_pk, .lamports = 1_000_000, .data_len = 0, .owner = from_owner, .is_writable = true, .is_signer = false },
+        .{ .pubkey = base_pk, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+        .{ .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    const data = try std.testing.allocator.alloc(u8, 4 + 8 + 8 + seed.len + 32);
+    defer std.testing.allocator.free(data);
+    std.mem.writeInt(u32, data[0..4], 11, .little);
+    std.mem.writeInt(u64, data[4..12], 1000, .little);
+    std.mem.writeInt(u64, data[12..20], seed.len, .little);
+    @memcpy(data[20 .. 20 + seed.len], seed);
+    @memcpy(data[20 + seed.len ..][0..32], &from_owner);
+
+    try t.expectError(error.M9_System_AddressWithSeedMismatch, execute(h.ctx, data));
 }
