@@ -78,12 +78,22 @@ const std = @import("std");
 const ic = @import("../invoke_ctx.zig");
 const InvokeContext = ic.InvokeContext;
 const trace = @import("mod.zig").trace;
+const VOTE_PROGRAM_ID = @import("mod.zig").VOTE_PROGRAM_ID;
 
 pub const COMPUTE_UNITS: u64 = 2_100; // agave-3.x DEFAULT_COMPUTE_UNITS for Vote
 
 pub const Error = error{
     M9_Vote_OutOfCompute,
     M9_Vote_NoActiveFrame,
+    M9_Vote_NotEnoughAccounts,
+    M9_Vote_AccountIndexOutOfBounds,
+    /// vote_processor.rs:108-116 — `try_borrow_instruction_account(0)` then
+    /// `if *me.get_owner() != id() { return Err(InvalidAccountOwner) }`,
+    /// checked BEFORE the instruction data is ever deserialized. Conformance
+    /// M2 finding #1 (913 fixtures): this file never read AccountView.owner
+    /// at all, so every wrong-owner fixture fell through to
+    /// InvalidInstructionData/UnknownInstructionTag instead.
+    M9_Vote_InvalidAccountOwner,
     M9_Vote_InvalidInstructionData,
     M9_Vote_UnknownInstructionTag,
     M9_Vote_VariantPending_InitializeAccount,
@@ -110,7 +120,19 @@ pub const Error = error{
 
 pub fn execute(ctx: *InvokeContext, ix_data: []const u8) Error!void {
     ctx.consumeCompute(COMPUTE_UNITS) catch return error.M9_Vote_OutOfCompute;
-    if (ctx.currentFrame() == null) return error.M9_Vote_NoActiveFrame;
+    const frame = ctx.currentFrame() orelse return error.M9_Vote_NoActiveFrame;
+
+    // vote_processor.rs:108-116 — real Agave borrows instruction account 0
+    // (the vote account) and rejects a wrong owner BEFORE it ever looks at
+    // the instruction data's shape or tag. Mirror that ordering exactly.
+    if (frame.account_indices.len < 1) return error.M9_Vote_NotEnoughAccounts;
+    const vote_acct_idx = frame.account_indices[0];
+    if (vote_acct_idx >= ctx.tx.accounts.len) return error.M9_Vote_AccountIndexOutOfBounds;
+    const vote_account = &ctx.tx.accounts[vote_acct_idx];
+    if (!std.mem.eql(u8, &vote_account.owner, &VOTE_PROGRAM_ID)) {
+        return error.M9_Vote_InvalidAccountOwner;
+    }
+
     if (ix_data.len < 4) return error.M9_Vote_InvalidInstructionData;
     const tag = std.mem.readInt(u32, ix_data[0..4], .little);
     trace("M9.vote.execute (tag={d})", .{tag});
@@ -147,21 +169,37 @@ pub fn selfTest() bool {
 // ── Tests ─────────────────────────────────────────────────────────────────
 
 const Harness = @import("test_harness.zig").Harness;
+const AccountSpec = @import("test_harness.zig").AccountSpec;
+
+// A correctly-owned vote account, for tests that exercise behavior AFTER the
+// owner-precondition check (data-shape/tag validation).
+fn voteOwnedSpec() AccountSpec {
+    return .{
+        .pubkey = [_]u8{0x44} ** 32,
+        .lamports = 1_000_000,
+        .data_len = 0,
+        .owner = VOTE_PROGRAM_ID,
+        .is_writable = true,
+        .is_signer = false,
+    };
+}
 
 test "M9 vote: empty data rejected" {
     const t = std.testing;
-    var h = try Harness.init(t.allocator, 10_000, &.{});
+    var specs = [_]AccountSpec{voteOwnedSpec()};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
     defer h.deinit();
-    try h.pushFrame(0, &.{});
+    try h.pushFrame(0, &.{0});
     defer h.popFrame();
     try t.expectError(error.M9_Vote_InvalidInstructionData, execute(h.ctx, &.{}));
 }
 
 test "M9 vote: unknown tag rejected" {
     const t = std.testing;
-    var h = try Harness.init(t.allocator, 10_000, &.{});
+    var specs = [_]AccountSpec{voteOwnedSpec()};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
     defer h.deinit();
-    try h.pushFrame(0, &.{});
+    try h.pushFrame(0, &.{0});
     defer h.popFrame();
     var data: [4]u8 = undefined;
     std.mem.writeInt(u32, data[0..4], 99, .little);
@@ -170,13 +208,57 @@ test "M9 vote: unknown tag rejected" {
 
 test "M9 vote: known tag dispatches to VariantPending error" {
     const t = std.testing;
-    var h = try Harness.init(t.allocator, 10_000, &.{});
+    var specs = [_]AccountSpec{voteOwnedSpec()};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
     defer h.deinit();
-    try h.pushFrame(0, &.{});
+    try h.pushFrame(0, &.{0});
     defer h.popFrame();
     var data: [4]u8 = undefined;
     std.mem.writeInt(u32, data[0..4], 2, .little); // Vote
     try t.expectError(error.M9_Vote_VariantPending_Vote, execute(h.ctx, &data));
+}
+
+// ── Conformance M2 finding #1 regression: owner-precondition ordering ──────
+// Root cause: agave-4.3.0-alpha.1-src/programs/vote/src/vote_processor.rs:
+// 108-116 checks accounts[0]'s owner BEFORE ever looking at instruction data.
+// 913 test-vectors fixtures (e.g.
+// vote/9bb9d5f29434f17da41dd9a7a8c92d03bc21ac0f_3157971.fix) expect
+// result=47 (InvalidAccountOwner) but this file previously returned
+// InvalidInstructionData/UnknownInstructionTag instead, since it never read
+// AccountView.owner at all.
+
+test "M9 vote: wrong owner -> InvalidAccountOwner, fires before data-shape check" {
+    const t = std.testing;
+    const WRONG_OWNER = [_]u8{0xAB} ** 32;
+    var specs = [_]AccountSpec{.{
+        .pubkey = [_]u8{0x44} ** 32,
+        .lamports = 1_000_000,
+        .data_len = 0,
+        .owner = WRONG_OWNER,
+        .is_writable = true,
+        .is_signer = false,
+    }};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+    // Empty ix_data would otherwise trip InvalidInstructionData first -- proves
+    // the owner check really does run BEFORE the data-shape check, matching
+    // real Agave's own check order (vote_processor.rs:108-116), not just that
+    // wrong-owner is rejected somehow.
+    try t.expectError(error.M9_Vote_InvalidAccountOwner, execute(h.ctx, &.{}));
+}
+
+test "M9 vote: no accounts in frame -> NotEnoughAccounts, not a panic" {
+    const t = std.testing;
+    var specs = [_]AccountSpec{voteOwnedSpec()};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    try h.pushFrame(0, &.{}); // empty account_indices -- adversarial/fuzz shape
+    defer h.popFrame();
+    var data: [4]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 2, .little);
+    try t.expectError(error.M9_Vote_NotEnoughAccounts, execute(h.ctx, &data));
 }
 
 test "M9 vote: OutOfCompute when meter short" {
