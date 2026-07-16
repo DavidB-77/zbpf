@@ -14,9 +14,16 @@
 //!     update the anchor in the same commit, with a note) or a REGRESSION (an
 //!     unrelated change perturbed CU — then it is a bug, do NOT update the
 //!     anchor to make the test pass).
-//!   • Exhaustion / revert rows report the FULL budget (1_400_000): a program
-//!     that faults (OutOfCompute, AccessViolation) or returns non-zero r0
-//!     consumes the whole budget by validator convention ("tx dies here").
+//!   • Exhaustion rows report the FULL budget (1_400_000): a program that
+//!     genuinely runs the meter to zero (OutOfCompute) consumes the whole
+//!     budget for real. Revert/fault rows that do NOT exhaust the meter
+//!     (AccessViolation, a non-zero-r0 program revert, ...) report their real
+//!     PARTIAL consumption up to the failure point (conformance M2 finding
+//!     #2 fix, 2026-07-16 — session.zig's `dispatchBpf` used to hardcode the
+//!     full budget on every failure path; it now settles the VM's actual
+//!     due-instruction count into the compute meter the same way the success
+//!     path always has, so only genuine exhaustion still yields the full
+//!     budget). See that fix's commit for the before/after numbers.
 //!
 //! ── Anchors (feature_set = pre-activation default) ───────────────────────────
 //!   hello_zig            105        (log + return; ignores input)
@@ -26,9 +33,9 @@
 //!   compute_loop_zig@100 734        (100-iter data-driven loop)
 //!   compute_loop_zig@200 1434       (200-iter loop — scales linearly)
 //!   multi_log_zig        414        (four sol_log_ lines)
-//!   return_nonzero_zig  1400000     (r0=42 revert → full budget)
-//!   cu_exhaust_zig      1400000     (OutOfCompute → full budget)
-//!   oob_zig             1400000     (AccessViolation → full budget)
+//!   return_nonzero_zig   105        (r0=42 revert → real partial, not full budget)
+//!   cu_exhaust_zig      1400000     (OutOfCompute → genuine exhaustion, full budget)
+//!   oob_zig               20        (AccessViolation on first store → real partial)
 //! See TESTING.md for the deliberate-update-vs-regression workflow.
 
 const std = @import("std");
@@ -153,10 +160,37 @@ test "CU snapshot: multi_log_zig == 414" {
     try assertCu(alloc, "tests/bpf_fixtures/multi_log_zig.so", &.{}, &accts, null, 414);
 }
 
-test "CU snapshot: revert/exhaust rows report full budget (1_400_000)" {
+// ── CU-on-failure accounting fix (conformance M2 finding #2, 2026-07-16) ───
+// Pre-fix, EVERY faulting/reverting program reported the full budget
+// (1_400_000) regardless of how little it actually ran, per the file header
+// comment above ("Exhaustion / revert rows report the FULL budget"). That
+// comment was only really true for genuine CU exhaustion; real Agave charges
+// the actual partial consumption for every other failure class. Verified
+// empirically post-fix (all 3 rows below re-measured, not guessed):
+//   - cu_exhaust_zig loops until OutOfCompute: due_insn_count overdraws the
+//     meter at the moment of failure, so consumeCompute() zeroes it and the
+//     settle still yields the full budget (1_400_000) -- genuine exhaustion,
+//     correctly unchanged.
+//   - return_nonzero_zig sets r0=42 and exits almost immediately: settles to
+//     105 CU, identical to hello_zig's baseline shape (same size of program,
+//     same minimal work) -- was wrongly reported as 1_400_000 before this fix.
+//   - oob_zig traps (AccessViolation) on its very first out-of-bounds store,
+//     before doing much else: settles to 20 CU -- was wrongly reported as
+//     1_400_000 before this fix.
+test "CU snapshot: return_nonzero_zig == 105 (real partial, was wrongly 1_400_000 pre-fix)" {
     const alloc = std.testing.allocator;
     const accts = [_]zbpf.AccountSnapshot{.{ .pubkey = [_]u8{0xA0} ** 32, .lamports = 1_000_000, .owner = OWNER, .data = &([_]u8{0} ** 8), .is_writable = true, .is_signer = true }};
-    try assertCu(alloc, "tests/bpf_fixtures/return_nonzero_zig.so", &.{}, &accts, null, zbpf.DEFAULT_COMPUTE_BUDGET);
+    try assertCu(alloc, "tests/bpf_fixtures/return_nonzero_zig.so", &.{}, &accts, null, 105);
+}
+
+test "CU snapshot: cu_exhaust_zig == 1_400_000 (genuine exhaustion, correctly unchanged)" {
+    const alloc = std.testing.allocator;
+    const accts = [_]zbpf.AccountSnapshot{.{ .pubkey = [_]u8{0xA0} ** 32, .lamports = 1_000_000, .owner = OWNER, .data = &([_]u8{0} ** 8), .is_writable = true, .is_signer = true }};
     try assertCu(alloc, "tests/bpf_fixtures/cu_exhaust_zig.so", &.{}, &accts, null, zbpf.DEFAULT_COMPUTE_BUDGET);
-    try assertCu(alloc, "tests/bpf_fixtures/oob_zig.so", &.{}, &accts, null, zbpf.DEFAULT_COMPUTE_BUDGET);
+}
+
+test "CU snapshot: oob_zig == 20 (real partial, was wrongly 1_400_000 pre-fix)" {
+    const alloc = std.testing.allocator;
+    const accts = [_]zbpf.AccountSnapshot{.{ .pubkey = [_]u8{0xA0} ** 32, .lamports = 1_000_000, .owner = OWNER, .data = &([_]u8{0} ** 8), .is_writable = true, .is_signer = true }};
+    try assertCu(alloc, "tests/bpf_fixtures/oob_zig.so", &.{}, &accts, null, 20);
 }

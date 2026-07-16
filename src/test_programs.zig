@@ -144,6 +144,55 @@ test "programs: oob_zig out-of-bounds store is a contained VM fault" {
     try std.testing.expectEqual(@as(usize, 0), result.mutations.len);
 }
 
+// ── direct_mapping OOB-crash fix (conformance M2, 98 vm-programs fixtures) ──
+// Pre-fix: `deserializeReturn` (serialize.zig:764-789) returns an empty
+// placeholder `out.data` under direct_mapping (the real post-execution bytes
+// land straight in `owned.tx.accounts[i].data` via the mapped region, never
+// round-tripped through the shared buffer) while `out.data_len` still holds
+// the account's real, non-zero length read from the buffer's length prefix.
+// `session.zig`'s mutation-extraction loop unconditionally sliced
+// `out.data[0..out.data_len]`, which panics (`index out of bounds`) whenever
+// a writable account has nonzero data under this mode -- reproducible with
+// ANY data-writing program (counter_zig.so here), not something specific to
+// CPI. Fixed by gating that slice behind `!direct_mapping_active` (mirroring
+// the identical, already-tested gate `cpi.zig`'s own writeback uses,
+// cpi.zig:1908-1928) and always trusting `canon.data` under direct_mapping.
+// direct_mapping presupposes vasa (serialize.zig:17-20's own documented
+// invariant — "unsupported combination is bare account_data_direct_mapping
+// =true WITHOUT virtual_address_space_adjustments=true"), so both gates are
+// set together, matching how the two SIMDs actually co-activate.
+test "programs: counter_zig under direct_mapping does not crash (session.zig OOB-crash fix)" {
+    const alloc = std.testing.allocator;
+    const elf_bytes = try readFixture(alloc, "tests/bpf_fixtures/counter_zig.so");
+    defer alloc.free(elf_bytes);
+
+    var d0 = acct8(41);
+    var d1 = acct8(100);
+    const accts = [_]zbpf.AccountSnapshot{
+        .{ .pubkey = [_]u8{0xA0} ** 32, .lamports = 1_000_000, .owner = OWNER, .data = &d0, .is_writable = true, .is_signer = true },
+        .{ .pubkey = [_]u8{0xB1} ** 32, .lamports = 2_000_000, .owner = OWNER, .data = &d1, .is_writable = true },
+    };
+    // Reaching this assertion at all is the proof: pre-fix this panicked
+    // (SIGABRT) partway through the mutation-extraction loop instead of
+    // returning a normal RunResult.
+    var result = try zbpf.run(alloc, .{
+        .program_id = PROGRAM_ID,
+        .elf_bytes = elf_bytes,
+        .ix_data = &[_]u8{9},
+        .accounts = &accts,
+        .feature_set = .{ .vasa = true, .direct_mapping = true },
+    });
+    defer result.deinit();
+    // No host crash is the primary assertion; a clean, non-garbage outcome
+    // either way (success or a cleanly-reported dispatch_error) is acceptable
+    // -- direct_mapping's own memory-region wiring at the top-level dispatch
+    // path is a separate, out-of-scope gap (regions are computed but not
+    // threaded into the VM's memory map here, unlike the CPI path), so this
+    // test's job is specifically "does not crash the host", not "direct
+    // mapping is fully functional at the top level".
+    _ = result.success();
+}
+
 // ── multi_log: every sol_log_ line is captured, in order ─────────────────────
 test "programs: multi_log_zig captures all four log lines in order" {
     const alloc = std.testing.allocator;

@@ -277,9 +277,33 @@ pub const RunOptions = struct {
 pub const RunResult = struct {
     /// Program return code (r0). `0` = success; non-zero = program-level revert.
     return_code: u64,
-    /// CUs consumed. Exact on success; on failure/revert the full budget is
-    /// reported (matches Agave "consumed N of N" on exhaustion / abort).
+    /// CUs consumed. Exact on success. On an EXECUTION-time failure/revert
+    /// (heap-cost charge, `vm.run()` fault, or a non-zero-r0 program revert)
+    /// this is now also the genuine partial consumption up to the failure
+    /// point (conformance M2 finding #2 fix, 2026-07-16): real Agave only
+    /// burns the full budget for actual CU exhaustion; every other
+    /// `InstructionError` (memory fault, unsupported instruction, an
+    /// explicit program abort, a CPI privilege violation, a non-zero-r0
+    /// revert, ...) charges only what ran before the failure. `dispatchBpf`
+    /// settles the VM's `due_insn_count` into the same compute meter the
+    /// success path already uses (`ctx.consumeCompute` +
+    /// `ctx.computeRemaining()`) on each of those paths instead of
+    /// hardcoding the full `compute_budget` — a real CU exhaustion still
+    /// naturally yields the full budget here, because `consumeCompute`
+    /// zeroes the meter when the settle amount overdraws it. Unchanged (0):
+    /// PRE-execution load/verify failures (`ProgramNotLoadable`/
+    /// `LoadFailed`/`VerifyFailed`/etc.) never construct `ctx` at all, so
+    /// they still report 0 -- out of this fix's scope, matches long-standing
+    /// behavior `test_malformed_elf.zig` already covers.
     consumed_cu: u64,
+    /// Plain "did dispatch fail" flag (pre-existing meaning, unchanged by the
+    /// `consumed_cu` fix above) -- NOT literally `consumed_cu ==
+    /// compute_budget`; a failed run's `consumed_cu` may now be a genuine
+    /// partial value while this stays `true`. Kept this way because the
+    /// pre-execution load/verify paths never touch `ctx`/`consumed_cu` and
+    /// are out of this fix's scope (see `consumed_cu`'s doc above) -- redefining
+    /// this field to track `consumed_cu` exactly would silently flip it to
+    /// `false` for those paths too.
     cu_is_full_budget: bool,
     /// `null` = ran to EXIT; else the named `RunError`.
     dispatch_error: ?[]const u8,
@@ -412,8 +436,13 @@ fn runMetered(alloc: std.mem.Allocator, cache: *V2ProgramCache, opts: RunOptions
 
     // On a clean dispatch the engine returns []mutations and r0==0 (a non-zero
     // r0 surfaces as RunFailed, but its exact value is still propagated into
-    // `return_code` below so embedders can read the program's return code). On
-    // failure the full budget is reported.
+    // `return_code` below so embedders can read the program's return code).
+    // `cu_is_full_budget` stays a plain "did dispatch fail" flag (its
+    // pre-existing meaning, still relied on by the pre-execution load/verify
+    // failure paths above, which never touch `ctx`/`consumed_cu` and are out
+    // of this fix's scope) -- it is NOT literally `consumed_cu ==
+    // compute_budget` post-fix; see `consumed_cu`'s own doc comment for the
+    // now-accurate partial-consumption-on-failure semantics.
     const failed = dispatch_error != null;
     const logs = try g_log_lines.toOwnedSlice(alloc);
 
@@ -605,7 +634,10 @@ fn dispatchBpf(
     defer ctx.pop();
 
     ctx.chargeHeapCost() catch {
-        consumed_out.* = compute_budget;
+        // consumeCompute() already zeroed ctx's compute_remaining on this
+        // overdraw (invoke_ctx.zig:490-496), so this naturally reports the
+        // full budget here — genuine exhaustion, not a hardcoded fallback.
+        consumed_out.* = compute_budget -| ctx.computeRemaining();
         return error.RunFailed;
     };
 
@@ -625,17 +657,35 @@ fn dispatchBpf(
     vm.reg[1] = memory.MM_INPUT_START;
     vm.reg[2] = @intCast(serialized.instruction_data_offset);
 
+    // CU-on-failure accounting (conformance M2 finding #2 fix, 2026-07-16):
+    // fold the VM's still-due instruction count into the shared meter and
+    // report whatever's ACTUALLY left, on every failure path below, using
+    // the exact same settle sequence the success path already performs
+    // (`ctx.consumeCompute(vm.due_insn_count)` then
+    // `compute_budget -| ctx.computeRemaining()`). Real Agave only burns the
+    // full budget for genuine CU exhaustion; every other InstructionError
+    // (memory fault, unsupported instruction, an explicit program abort, a
+    // CPI privilege violation, a non-zero-r0 revert, ...) interrupts the
+    // instruction mid-flight and charges only what was consumed up to that
+    // point. This needs no special-casing for real exhaustion: when
+    // `vm.due_insn_count` overdraws the meter, `consumeCompute` zeroes
+    // `compute_remaining` itself (invoke_ctx.zig:490-496), so the settle
+    // still yields the full budget in that case.
     const r0_value = vm.run() catch {
-        consumed_out.* = compute_budget;
+        ctx.consumeCompute(vm.due_insn_count) catch {};
+        consumed_out.* = compute_budget -| ctx.computeRemaining();
         return error.RunFailed;
     };
     if (r0_value != 0) {
-        // Program-level revert (non-zero r0). Full budget reported (tx dies
-        // here), matching the validator's `v2DispatchBpfProgramMetered`; the
-        // exact r0 is surfaced through `return_code` so an embedder can read
-        // the program's return code even on a revert.
+        // Program-level revert (non-zero r0); tx dies here, matching the
+        // validator's `v2DispatchBpfProgramMetered`. The exact r0 is
+        // surfaced through `return_code` so an embedder can read the
+        // program's return code even on a revert. Same settle-then-report CU
+        // logic as the `vm.run()` failure branch above -- exact partial
+        // consumption, not a blanket full-budget charge.
         return_code_out.* = r0_value;
-        consumed_out.* = compute_budget;
+        ctx.consumeCompute(vm.due_insn_count) catch {};
+        consumed_out.* = compute_budget -| ctx.computeRemaining();
         return error.RunFailed;
     }
 
@@ -674,7 +724,21 @@ fn dispatchBpf(
         // slot (direct writes land there). Pick whichever differs from pre-state.
         const post_lamports: u64 = if (out.lamports != s.lamports) out.lamports else canon.lamports;
         const post_owner: [32]u8 = if (!std.mem.eql(u8, &out.owner, &s.owner)) out.owner else canon.owner;
-        const post_data: []const u8 = if (out.data_len != s.data.len or
+        // OOB-crash fix (conformance M2 finding, 98 fixtures, 2026-07-16):
+        // under direct_mapping (SIMD-0460 MODE 3), `deserializeReturn` always
+        // returns an empty placeholder `out.data` (serialize.zig:764-789 —
+        // the real payload was written straight into `canon.data` via the
+        // mapped region, never round-tripped through the shared buffer) while
+        // `out.data_len` still holds the account's real, non-zero length read
+        // from the buffer's length prefix. Slicing `out.data[0..out.data_len]`
+        // in that combination panics (`out.data.len == 0 < out.data_len`).
+        // Mirror the same direct_mapping gate cpi.zig's own writeback already
+        // uses (cpi.zig:1908-1928, "Replacing a.data with out.data here would
+        // CORRUPT the canonical post-state with zeros"): under DM, `canon`
+        // already holds the correct post-state, so never consult `out.data`.
+        const post_data: []const u8 = if (direct_mapping_active)
+            canon.data
+        else if (out.data_len != s.data.len or
             (out.data_len > 0 and !std.mem.eql(u8, out.data[0..out.data_len], s.data)))
             out.data[0..out.data_len]
         else
