@@ -149,7 +149,20 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             if (body.len < 32 + 8) return error.M9_System_InvalidInstructionData;
             const base: Pubkey32 = body[0..32].*;
             const seed_len = std.mem.readInt(u64, body[32..40], .little);
-            if (body.len < 40 + seed_len + 8 + 8 + 32) return error.M9_System_InvalidInstructionData;
+            // vex-2026-07-16-seedlen-ovf: seed_len is attacker-controlled
+            // (read straight from ix_data) -- a crafted fixture/instruction
+            // with a huge seed_len (e.g. near u64::MAX) made this bound check
+            // itself overflow u64 with plain `+`, which panics in Debug/
+            // ReleaseSafe builds (integer-overflow trap), not just returns
+            // the intended InvalidInstructionData. Saturating add fixes it:
+            // an overflowing sum saturates to maxInt(u64), which is always
+            // >= any real body.len, so the check still correctly rejects the
+            // fixture -- same outcome as a non-overflowing "too short" case,
+            // just reached without crashing the process. Found via
+            // vexor-conformance M2's full-corpus native-dispatch run (in-
+            // process, so this crash would otherwise take the whole run down
+            // the same way session.zig:678 did for the BPF path in M1).
+            if (body.len < 40 +| seed_len +| 8 +| 8 +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[40 .. 40 + seed_len];
             const rest = body[40 + seed_len ..];
             return .{ .create_account_with_seed = .{
@@ -182,7 +195,8 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             if (body.len < 32 + 8) return error.M9_System_InvalidInstructionData;
             const base: Pubkey32 = body[0..32].*;
             const seed_len = std.mem.readInt(u64, body[32..40], .little);
-            if (body.len < 40 + seed_len + 8 + 32) return error.M9_System_InvalidInstructionData;
+            // vex-2026-07-16-seedlen-ovf (see CreateAccountWithSeed above).
+            if (body.len < 40 +| seed_len +| 8 +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[40 .. 40 + seed_len];
             const rest = body[40 + seed_len ..];
             return .{ .allocate_with_seed = .{
@@ -197,7 +211,8 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             if (body.len < 32 + 8) return error.M9_System_InvalidInstructionData;
             const base: Pubkey32 = body[0..32].*;
             const seed_len = std.mem.readInt(u64, body[32..40], .little);
-            if (body.len < 40 + seed_len + 32) return error.M9_System_InvalidInstructionData;
+            // vex-2026-07-16-seedlen-ovf (see CreateAccountWithSeed above).
+            if (body.len < 40 +| seed_len +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[40 .. 40 + seed_len];
             const owner = body[40 + seed_len ..][0..32].*;
             return .{ .assign_with_seed = .{ .base = base, .seed = seed, .owner = owner } };
@@ -207,7 +222,8 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             if (body.len < 8 + 8) return error.M9_System_InvalidInstructionData;
             const lamports = std.mem.readInt(u64, body[0..8], .little);
             const seed_len = std.mem.readInt(u64, body[8..16], .little);
-            if (body.len < 16 + seed_len + 32) return error.M9_System_InvalidInstructionData;
+            // vex-2026-07-16-seedlen-ovf (see CreateAccountWithSeed above).
+            if (body.len < 16 +| seed_len +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[16 .. 16 + seed_len];
             const from_owner = body[16 + seed_len ..][0..32].*;
             return .{ .transfer_with_seed = .{
@@ -1151,4 +1167,53 @@ test "M9 system: CreateAccount (tag=0) transfers, allocates, assigns" {
     try t.expectEqual(@as(u8, 0x7e), h.ctx.tx.accounts[1].owner[0]);
     // Free the arena-style resize buffer (test harness uses gpa).
     h.ctx.allocator.free(h.ctx.tx.accounts[1].data);
+}
+
+// ── vex-2026-07-16-seedlen-ovf regression KATs ───────────────────────────────
+//
+// Found via vexor-conformance M2's full-corpus native-dispatch run: a fixture
+// (or any adversarial CreateAccountWithSeed/AllocateWithSeed/AssignWithSeed/
+// TransferWithSeed instruction) with a huge attacker-controlled seed_len made
+// decode()'s own bounds check overflow u64 with plain `+`, which panics
+// (integer-overflow trap) in Debug/ReleaseSafe builds instead of cleanly
+// returning M9_System_InvalidInstructionData. Fixed with saturating add (`+|`)
+// at all four with-seed call sites. These KATs assert the fix: a seed_len of
+// `maxInt(u64)` must decode-reject cleanly, not crash the process.
+
+test "vex-2026-07-16-seedlen-ovf: CreateAccountWithSeed with seed_len=maxInt(u64) rejects cleanly, no overflow panic" {
+    const t = std.testing;
+    var data: [4 + 32 + 8]u8 = undefined; // tag(4) + base(32) + seed_len(8), no seed/lamports/space/owner bytes at all
+    std.mem.writeInt(u32, data[0..4], 3, .little); // CreateAccountWithSeed
+    @memset(data[4..36], 0xAB); // base
+    std.mem.writeInt(u64, data[36..44], std.math.maxInt(u64), .little); // adversarial seed_len
+    try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
+}
+
+test "vex-2026-07-16-seedlen-ovf: AllocateWithSeed with seed_len=maxInt(u64) rejects cleanly" {
+    const t = std.testing;
+    var data: [4 + 32 + 8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 9, .little); // AllocateWithSeed
+    @memset(data[4..36], 0xAB);
+    std.mem.writeInt(u64, data[36..44], std.math.maxInt(u64), .little);
+    try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
+}
+
+test "vex-2026-07-16-seedlen-ovf: AssignWithSeed with seed_len=maxInt(u64) rejects cleanly" {
+    const t = std.testing;
+    var data: [4 + 32 + 8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 10, .little); // AssignWithSeed
+    @memset(data[4..36], 0xAB);
+    std.mem.writeInt(u64, data[36..44], std.math.maxInt(u64), .little);
+    try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
+}
+
+test "vex-2026-07-16-seedlen-ovf: TransferWithSeed with seed_len=maxInt(u64) rejects cleanly" {
+    const t = std.testing;
+    // TransferWithSeed body = data[4..]; seed_len lives at body[8..16] i.e.
+    // data[12..20] (tag(4) + lamports(8) + seed_len(8)).
+    var data: [4 + 8 + 8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 11, .little); // TransferWithSeed
+    std.mem.writeInt(u64, data[4..12], 100, .little); // lamports
+    std.mem.writeInt(u64, data[12..20], std.math.maxInt(u64), .little); // adversarial seed_len
+    try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
 }
