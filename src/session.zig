@@ -289,6 +289,13 @@ pub const RunResult = struct {
     mutations: []AccountMutation,
     /// Captured `sol_log_` program output lines.
     logs: [][]u8,
+    /// Bytes set by the program via `sol_set_return_data` (empty if the
+    /// program never called it, or if the run failed before a value could be
+    /// captured). Sourced from `TransactionContext.return_data.data`
+    /// (`vm/invoke_ctx.zig:190-210`), which `sol_set_return_data`
+    /// (`vm/syscalls.zig:1710-1721`) already populates during a normal run —
+    /// this field only adds the copy-out at session teardown.
+    return_data: []u8 = &.{},
 
     alloc: std.mem.Allocator,
 
@@ -301,6 +308,7 @@ pub const RunResult = struct {
         self.alloc.free(self.mutations);
         for (self.logs) |l| self.alloc.free(l);
         self.alloc.free(self.logs);
+        self.alloc.free(self.return_data);
     }
 };
 
@@ -385,6 +393,7 @@ fn runMetered(alloc: std.mem.Allocator, cache: *V2ProgramCache, opts: RunOptions
     var dispatch_error: ?[]const u8 = null;
     var sbpf_version: []const u8 = "unknown";
     var return_code: u64 = 0;
+    var return_data: []u8 = &.{};
 
     const muts: []AccountMutation = dispatchBpf(
         alloc,
@@ -395,6 +404,7 @@ fn runMetered(alloc: std.mem.Allocator, cache: *V2ProgramCache, opts: RunOptions
         &consumed_cu,
         &sbpf_version,
         &return_code,
+        &return_data,
     ) catch |e| blk: {
         dispatch_error = @errorName(e);
         break :blk &.{};
@@ -415,6 +425,7 @@ fn runMetered(alloc: std.mem.Allocator, cache: *V2ProgramCache, opts: RunOptions
         .sbpf_version = sbpf_version,
         .mutations = muts,
         .logs = logs,
+        .return_data = return_data,
         .alloc = alloc,
     };
 }
@@ -428,9 +439,11 @@ fn dispatchBpf(
     consumed_out: *u64,
     sbpf_version_out: *[]const u8,
     return_code_out: *u64,
+    return_data_out: *[]u8,
 ) RunError![]AccountMutation {
     consumed_out.* = 0;
     return_code_out.* = 0;
+    return_data_out.* = &.{};
     const elf_bytes = opts.elf_bytes;
     const ix_data = opts.ix_data;
     const snapshots = opts.accounts;
@@ -629,6 +642,14 @@ fn dispatchBpf(
     // CU settle (success): fold residual VM insns into the meter, report exact.
     ctx.consumeCompute(vm.due_insn_count) catch {};
     consumed_out.* = compute_budget -| ctx.computeRemaining();
+
+    // Copy out any `sol_set_return_data` payload (owned.tx.return_data is
+    // torn down by `owned.deinit()` on function exit, so this must happen
+    // before that defer runs). Only reachable on a clean run (r0==0); a
+    // failed/reverted run reports no return data, matching `mutations` above.
+    if (owned.tx.return_data.data.items.len > 0) {
+        return_data_out.* = alloc.dupe(u8, owned.tx.return_data.data.items) catch return error.OutOfMemory;
+    }
 
     // ── 7. Deserialize post-state → mutations ────────────────────────────────
     const outputs = alloc.alloc(serialize.AccountOutput, snapshots.len) catch return error.OutOfMemory;
