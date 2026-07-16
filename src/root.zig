@@ -51,6 +51,13 @@ const builtins_resolver = @import("vm/builtins_resolver.zig");
 pub const builtinsResolver = builtins_resolver.builtinsResolver;
 pub const builtinsSelfTest = builtins_resolver.selfTest;
 
+// M2 (vexor-conformance) addition: named-error native-builtin dispatch, for
+// embedders that need the specific `builtins.BuiltinError` variant name
+// rather than the coarse `ResolverError` the CPI-facing vtable exposes. See
+// `builtins_resolver.zig`'s doc comment for the full rationale.
+pub const dispatchBuiltinNamed = builtins_resolver.dispatchBuiltinNamed;
+pub const NamedDispatchResult = builtins_resolver.NamedDispatchResult;
+
 // ── Lower-level VM surface (advanced embedders) ──────────────────────────────
 pub const vm = struct {
     pub const elf = @import("vm/elf.zig");

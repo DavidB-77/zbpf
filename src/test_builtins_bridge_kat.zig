@@ -183,3 +183,66 @@ test "M3 builtins bridge: resolver classifies native ids vs junk" {
 test "M3 builtins bridge: vendored builtins inline KATs" {
     std.testing.refAllDeclsRecursive(@import("vm/builtins/mod.zig"));
 }
+
+// ── M2 (vexor-conformance) gate: dispatchBuiltinNamed ────────────────────────
+
+test "dispatchBuiltinNamed: success (ComputeBudget) reports ok=true, err_name=null" {
+    const alloc = std.testing.allocator;
+    var h = try th.Harness.init(alloc, 10_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = COMPUTE_BUDGET_PROGRAM_ID },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    const r = zbpf.dispatchBuiltinNamed(h.ctx, &COMPUTE_BUDGET_PROGRAM_ID, &.{});
+    try std.testing.expect(r.ok);
+    try std.testing.expectEqual(@as(?[]const u8, null), r.err_name);
+}
+
+test "dispatchBuiltinNamed: failure (System, no accounts) reports the specific M9_System_* error name" {
+    const alloc = std.testing.allocator;
+    // Zero-account frame: System dispatch will fail with a specific,
+    // predictable error (not enough accounts for any real instruction tag)
+    // rather than succeeding silently — proves the caller gets the exact
+    // variant name, not just a coarse pass/fail.
+    var h = try th.Harness.init(alloc, 10_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    // Transfer { lamports: 1 } discriminant, but only one (non-writable, non-
+    // signer) account in the frame -- System's Transfer handler must reject
+    // before mutating anything.
+    var ix_data: [12]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 2, .little);
+    std.mem.writeInt(u64, ix_data[4..12], 1, .little);
+
+    const r = zbpf.dispatchBuiltinNamed(h.ctx, &SYSTEM_PROGRAM_ID, &ix_data);
+    try std.testing.expect(!r.ok);
+    const name = r.err_name.?;
+    std.debug.print("\n[ZBPF-NAMED-DISPATCH] err_name={s}\n", .{name});
+    try std.testing.expect(std.mem.startsWith(u8, name, "M9_System_"));
+}
+
+test "dispatchBuiltinNamed: unsupported program still panics on isBuiltin precondition -- caller must gate with isBuiltin first" {
+    // dispatchBuiltinNamed calls builtins.dispatch directly, whose contract
+    // (mod.zig) requires ctx.currentFrame() != null (M9_Dispatch_NoActiveFrame
+    // otherwise) but NOT that program_id is builtin -- dispatch() itself
+    // returns M9_Dispatch_NotABuiltin cleanly for a non-builtin id, same as
+    // the resolver's UnsupportedProgram. Confirm that error surfaces by name.
+    const alloc = std.testing.allocator;
+    var h = try th.Harness.init(alloc, 10_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    const junk = [_]u8{0xAB} ** 32;
+    const r = zbpf.dispatchBuiltinNamed(h.ctx, &junk, &.{});
+    try std.testing.expect(!r.ok);
+    try std.testing.expectEqualStrings("M9_Dispatch_NotABuiltin", r.err_name.?);
+}

@@ -79,6 +79,42 @@ pub fn builtinsResolver() NativeProgramResolver {
 pub const selfTest = builtins.selfTest;
 pub const BuiltinSelfTestReport = builtins.BuiltinSelfTestReport;
 
+// ── Named-error dispatch (M2 conformance-harness addition) ──────────────────
+//
+// `NativeProgramResolver.dispatch` (the production CPI seam above) folds every
+// `builtins.BuiltinError` variant into the small `ResolverError` set
+// (`UnsupportedProgram` / `BuiltinExecutionFailed`) by design — `cpi.zig` only
+// needs pass/fail, and a stable two-variant vtable signature keeps the seam
+// swappable. A conformance harness scoring `InstrEffects.result`/`custom_err`
+// against Agave's `InstructionError` ordinal needs the SPECIFIC error, not
+// just "failed" — the same granularity `RunResult.dispatch_error: ?[]const u8`
+// already provides on the BPF path (session.zig), which
+// `vexor-conformance/src/utils.zig`'s `dispatchErrorToOrdinal` already consumes
+// by name. This function mirrors that existing string-based error-decode
+// pattern for the native-builtin path instead of inventing a new one.
+//
+// Additive-only: does not change `NativeProgramResolver`'s vtable shape or any
+// existing caller (`cpi.zig` is unaffected). `ctx` must already have an active
+// instruction-stack frame pushed by the caller (same precondition as
+// `builtins.dispatch` / the resolver's own `dispatch`).
+pub const NamedDispatchResult = struct {
+    ok: bool,
+    /// `@errorName(err)` of the specific `builtins.BuiltinError` variant on
+    /// failure (e.g. "M9_System_InsufficientFunds"), null on success.
+    err_name: ?[]const u8 = null,
+};
+
+pub fn dispatchBuiltinNamed(
+    ic_ctx: *InvokeContext,
+    program_id: *const [32]u8,
+    ix_data: []const u8,
+) NamedDispatchResult {
+    builtins.dispatch(ic_ctx, program_id, ix_data) catch |err| {
+        return .{ .ok = false, .err_name = @errorName(err) };
+    };
+    return .{ .ok = true };
+}
+
 test "builtinsResolver claims all eight native program ids as builtins" {
     const r = builtinsResolver();
     // System program id = 32 zero bytes.
