@@ -119,6 +119,10 @@ pub const Error = error{
     // check above, a DIFFERENT ordinal. See `allocateAccountData`'s doc
     // comment.
     M9_System_ReadonlyDataModified,
+    // `can_data_be_changed`'s OTHER precondition (same citation): not owned
+    // by the currently-executing program. See executeAuthorizeNonce's doc
+    // comment for the fixture this was found from.
+    M9_System_ExternalAccountDataModified,
     // `checked_add_lamports`/`checked_sub_lamports`'s own `.ok_or(
     // InstructionError::ArithmeticOverflow)` -- the credit-side u64 overflow
     // case `transferVerified` guards explicitly (the debit side can't
@@ -1017,9 +1021,66 @@ fn executeAuthorizeNonce(ctx: *InvokeContext, new_authority: Pubkey32) Error!voi
                 .version = vsv.version, // legacy stays legacy, current stays current
                 .inner = .{ .initialized = new_data },
             };
+            // Conformance M2.2: real Agave's `authorize_nonce_account`
+            // (system_instruction.rs:213-226) writes via `account.
+            // set_state(&versions)`, which -- unlike UpgradeNonceAccount's
+            // explicit top-of-function owner check -- has NO explicit
+            // owner check of its own; the check is IMPLICIT, deferred to
+            // `set_state` -> `set_data_from_slice` ->
+            // `can_data_be_resized` -> `can_data_be_changed`
+            // (transaction-context/src/instruction_accounts.rs:338-348),
+            // which requires `is_owned_by_current_program()` ->
+            // ExternalAccountDataModified if not. zbpf's decode+rewrite had
+            // no equivalent check at all, so an adversarial fixture with a
+            // non-System-owned (but still-writable, still-Initialized)
+            // nonce account silently succeeded instead. Positioned here
+            // (immediately before the write, matching set_state's real
+            // position -- NOT alongside the top-of-function is_writable
+            // check, which fires unconditionally regardless of owner).
+            if (!std.mem.eql(u8, &acct.owner, &SYSTEM_PROGRAM_ID))
+                return error.M9_System_ExternalAccountDataModified;
             try encodeNonceState(new_vsv, acct.data);
         },
     }
+}
+
+test "M9 system: AuthorizeNonceAccount REJECTS a non-System-owned account with ExternalAccountDataModified" {
+    // Conformance M2.2, byte-level verified against system/b209e180...fix:
+    // real Agave's authorize_nonce_account has no explicit owner check of
+    // its own -- the check is implicit, deferred to set_state's internal
+    // can_data_be_changed (see executeAuthorizeNonce's doc comment). A
+    // writable, correctly-Initialized-and-signed nonce account owned by
+    // some OTHER program must still be rejected.
+    const t = std.testing;
+    const authority: Pubkey32 = [_]u8{0x44} ** 32;
+    var not_system: Pubkey32 = std.mem.zeroes(Pubkey32);
+    not_system[0] = 0x99;
+
+    var data: [80]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little); // version = current
+    std.mem.writeInt(u32, data[4..8], 1, .little); // state = initialized
+    @memcpy(data[8..40], &authority);
+    @memset(data[40..72], 0xEE); // durable_nonce (opaque, preserved verbatim)
+    std.mem.writeInt(u64, data[72..80], 5000, .little); // lamports_per_signature
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1, .data_len = 80, .owner = not_system, .is_writable = true, .is_signer = false },
+        .{ .pubkey = authority, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data);
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var new_authority: Pubkey32 = std.mem.zeroes(Pubkey32);
+    new_authority[0] = 0x55;
+    var ix_data: [4 + 32]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 7, .little); // AuthorizeNonceAccount
+    @memcpy(ix_data[4..36], &new_authority);
+
+    try t.expectError(error.M9_System_ExternalAccountDataModified, execute(h.ctx, &ix_data));
+    // Data must be UNCHANGED (authority field still the OLD one).
+    try t.expectEqualSlices(u8, &authority, h.ctx.tx.accounts[0].data[8..40]);
 }
 
 // ── Handler: UpgradeNonceAccount (variant 12) ──────────────────────────────
