@@ -747,10 +747,19 @@ fn executeAssignWithSeed(
     const a = &ctx.tx.accounts[idx];
 
     try verifySeedAddress(&a.pubkey, base, seed, &new_owner);
-    if (!a.is_writable) return error.M9_System_AccountNotWritable;
-    // assign() is a no-op (no signer needed) if already owned by new_owner.
+    // assign() is a no-op (no signer needed) if already owned by new_owner --
+    // this check runs BEFORE the signer check AND before set_owner()'s own
+    // preconditions in real Agave (system_processor.rs assign():124-127).
     if (std.mem.eql(u8, &a.owner, &new_owner)) return;
     if (!frameSignerPresent(ctx, frame, base)) return error.M9_System_MissingRequiredSignature;
+    // Conformance M2.2: same set_owner() preconditions as executeAssign
+    // (transaction-context/src/instruction_accounts.rs:91-111) -- this call
+    // site was missing the owned-by-System and zeroed-data checks entirely
+    // (only had an early, mis-ordered writable check). 4 test-vectors
+    // fixtures expected ModifiedProgramId here; Vexor silently reassigned.
+    if (!std.mem.eql(u8, &a.owner, &SYSTEM_PROGRAM_ID)) return error.M9_System_ModifiedProgramId;
+    if (!a.is_writable) return error.M9_System_ModifiedProgramId;
+    if (!isZeroed(a.data)) return error.M9_System_ModifiedProgramId;
     a.owner = new_owner;
 }
 
@@ -1151,6 +1160,38 @@ test "M9 system: Assign REJECTS an account not currently owned by System (Modifi
     @memcpy(data[4..36], &new_owner);
     try t.expectError(error.M9_System_ModifiedProgramId, execute(h.ctx, &data));
     try t.expectEqual(not_system, h.accounts[0].owner);
+}
+
+test "M9 system: AssignWithSeed REJECTS non-empty-data account with ModifiedProgramId" {
+    // executeAssignWithSeed had the same missing set_owner() preconditions
+    // as plain Assign (owned-by-System + zeroed-data) -- this call site
+    // additionally had a mis-ordered writable check (ran before the no-op/
+    // signer checks instead of after, per set_owner()'s real position).
+    const t = std.testing;
+    const base_pk = [_]u8{0x61} ** 32;
+    const new_owner = [_]u8{0x62} ** 32;
+    const seed = "vex-assign-with-seed-test";
+    const derived_pk = deriveWithSeedNoMarker(&base_pk, seed, &new_owner);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = derived_pk, .lamports = 1, .data_len = 8, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = base_pk, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    h.ctx.tx.accounts[0].data[0] = 0x99; // non-zero: set_owner must reject
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    const data = try std.testing.allocator.alloc(u8, 4 + 32 + 8 + seed.len + 32);
+    defer std.testing.allocator.free(data);
+    std.mem.writeInt(u32, data[0..4], 10, .little); // AssignWithSeed
+    @memcpy(data[4..36], &base_pk);
+    std.mem.writeInt(u64, data[36..44], seed.len, .little);
+    @memcpy(data[44 .. 44 + seed.len], seed);
+    @memcpy(data[44 + seed.len ..][0..32], &new_owner);
+
+    try t.expectError(error.M9_System_ModifiedProgramId, execute(h.ctx, data));
+    try t.expectEqual(SYSTEM_PROGRAM_ID, h.ctx.tx.accounts[0].owner);
 }
 
 test "M9 system: Allocate happy path GROWS a fresh (data_len=0) account" {
