@@ -675,6 +675,15 @@ fn solSha512(ic: *InvokeContext, vals: u64, vlen: u64, out: u64, _: u64, _: u64)
 // pure-Zig recover via std.crypto.sign.ecdsa.
 // ──────────────────────────────────────────────────────────────────────────────
 
+// Secp256k1RecoverError -> u64 encoding (solana-secp256k1-recover 3.1.1,
+// `impl From<Secp256k1RecoverError> for u64`, src/lib.rs:54-61). These are
+// SOFT return values (r0), not Zig errors -- the syscall itself always
+// "succeeds" at the VM level; the calling program decides what to do with a
+// nonzero r0.
+const SECP256K1_INVALID_HASH: u64 = 1;
+const SECP256K1_INVALID_RECOVERY_ID: u64 = 2;
+const SECP256K1_INVALID_SIGNATURE: u64 = 3;
+
 fn solSecp256k1Recover(
     ic: *InvokeContext,
     hash_addr: u64,
@@ -685,16 +694,49 @@ fn solSecp256k1Recover(
 ) SyscallError!u64 {
     traceEntry("sol_secp256k1_recover", ic, hash_addr, recovery_id, sig_addr, result_addr, 0);
     ic.consumeCompute(CuCost.secp256k1_recover_cost) catch return error.M6_ConsumeOverflow;
-    if (recovery_id > 1) return error.M6_Secp256k1RecoverError;
     const hash_ptr = try translateType(ic, [32]u8, hash_addr);
     const sig_ptr = try translateType(ic, [64]u8, sig_addr);
     const out = try translateMutSlice(ic, result_addr, 64);
+    // FIX (2026-07-17, SYSCALL-WIRING-TRUTH-AUDIT-2026-07-17.md finding #1,
+    // confirmed empirically by test-vectors/syscall/fixtures/secp256k1/ --
+    // 36 fixtures previously misclassified "we failed where Agave succeeds"):
+    // real Agave's SyscallSecp256k1Recover (agave-4.2.0-beta.1-src/syscalls/
+    // src/lib.rs:935-992) NEVER hard-aborts the instruction on a bad hash/
+    // signature/recovery_id -- every failure mode is `Ok(Secp256k1RecoverError
+    // ::*.into())`, a SOFT nonzero r0 that lets the calling program's own
+    // logic run (further instructions, CPIs, logging) after the syscall
+    // "succeeds." The prior `error.M6_Secp256k1RecoverError` raises here
+    // propagated to a hard hard `DispatchError.M4_RunFailed`
+    // (v2_dispatch.zig) -- the ENTIRE instruction was aborted, a genuine
+    // consensus-parity divergence, not merely a style difference.
+    //
+    // recovery_id range: agave's real check is `libsecp256k1::RecoveryId::
+    // parse` (libsecp256k1 0.7.2, src/lib.rs:718-724): `p < 4` (0..=3), NOT
+    // 0..=1 -- verified against the exact vendored crate source, not
+    // assumed. `rec_id: u2` below already only accepts 0..=3 at the type
+    // level, so the ONLY change needed is widening the pre-check from `> 1`
+    // to `> 3` and making it soft.
+    if (recovery_id > 3) {
+        traceExit("sol_secp256k1_recover", SECP256K1_INVALID_RECOVERY_ID);
+        return SECP256K1_INVALID_RECOVERY_ID;
+    }
     // Wave 3.5 wireup: vex_crypto.secp256k1.recoverPublicKey is now imported
     // as a build module dependency. Implementation is at
     // src/vex_crypto/secp256k1.zig:242 (recoverPublicKey).
     const rec_id: u2 = @intCast(recovery_id);
     const pk = vex_crypto.secp256k1.recoverPublicKey(hash_ptr, sig_ptr, rec_id) catch {
-        return error.M6_Secp256k1RecoverError;
+        // vex_crypto.secp256k1.recoverPublicKey does not yet distinguish
+        // Agave's 3-way InvalidHash(1)/InvalidRecoveryId(2)/InvalidSignature(3)
+        // split (recovery_id is already validated above) -- every remaining
+        // failure (bad hash parse, bad signature parse, recovery math
+        // failure) is reported as InvalidSignature(3), the same code Agave
+        // itself uses for BOTH its signature-parse AND recovery-math failure
+        // arms (lib.rs:978-986; only the hash-parse arm, InvalidHash=1, is a
+        // known, disclosed approximation this fix does not distinguish).
+        // This does NOT affect the fixed property (soft- vs hard-fail); it
+        // is a narrower, separately-tracked residual precision gap.
+        traceExit("sol_secp256k1_recover", SECP256K1_INVALID_SIGNATURE);
+        return SECP256K1_INVALID_SIGNATURE;
     };
     // Serialise the recovered public key into the agave-compatible 64-byte
     // form: X || Y, big-endian (drop the 0x04 prefix from SEC1 uncompressed).
@@ -1052,6 +1094,104 @@ const ALT_BN128_PAIRING_OUTPUT_SIZE: u64 = 32;
 // op kind after stripping the LE bit; drives cost + output size + FD call.
 const Bn128GroupKind = enum { g1_add, g1_mul, pairing, g2_add, g2_mul };
 
+/// True when two host byte ranges overlap at all (including exact aliasing,
+/// i.e. an in-place call where `in_addr == out_addr`).
+fn rangesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const a_end = a_start + a.len;
+    const b_start = @intFromPtr(b.ptr);
+    const b_end = b_start + b.len;
+    return a_start < b_end and b_start < a_end;
+}
+
+/// zolcrypt's bn254 compress/group-op functions use `@memcpy` internally,
+/// which PANICS (safety-checked builds) the instant `out`/`in` alias --
+/// even when the alias is byte-identical (a legitimate in-place call, e.g. a
+/// fuzzer setting `out_addr == in_addr`). Agave's own real implementation
+/// never crashes the process on this input shape (worst case: a wrong or
+/// soft-failed result, never an abort of the whole conformance run). Found
+/// empirically: `test-vectors/syscall/fixtures/alt_bn128/
+/// c16_6aaecc02f4cb3968.fix` panics `@memcpy arguments alias` inside
+/// `zolcrypt/src/bn254/curve.zig:95` via `g1Compress` -- crashing the ENTIRE
+/// in-process corpus run (no per-fixture isolation on this path, same class
+/// of risk M2's `system_program.zig` seed-length overflow crash was, see
+/// RESULTS-M2.md). Fix: stage `in` through a scratch heap copy whenever it
+/// overlaps `out`, so zolcrypt never receives aliasing pointers -- the
+/// resulting bytes are identical to a real in-place op (pure function of the
+/// input bytes), so this changes crash behavior only, never the answer.
+fn stageIfAliasing(ic: *InvokeContext, out: []const u8, in: []const u8) SyscallError![]const u8 {
+    if (!rangesOverlap(out, in)) return in;
+    return ic.allocator.dupe(u8, in) catch return error.M6_ConsumeOverflow;
+}
+fn freeStaged(ic: *InvokeContext, staged: []const u8, original: []const u8) void {
+    if (staged.ptr != original.ptr) ic.allocator.free(staged);
+}
+
+/// Agave's EXACT per-op input-length rule for `sol_alt_bn128_group_op`
+/// (verified against the primary source this pass, not assumed -- the prior
+/// comment on this function claimed "FD validates input length internally,"
+/// which turned out FALSE for zolcrypt's `g1Add`/`g1Mul`/etc: they silently
+/// accept/mis-read a wrong-length slice instead of rejecting it. Confirmed
+/// empirically: `test-vectors/syscall/fixtures/alt_bn128/m4_cbde4ab660fee324.fix`
+/// (op=G1_MUL_BE, in_len=97, one byte over the 96-byte limit) expects a soft
+/// `r0=1` reject; pre-fix zbpf returned `r0=0` with a computed-but-wrong
+/// result -- a real, silent divergence, not just a length-validation nicety.
+///
+/// Ground truth, `solana-bn254` v3.2.1 (the exact crate zbpf's own group-op
+/// id table comment already cites), read in full this pass:
+///   - `addition.rs` `alt_bn128_versioned_g1_addition`: BE `len > 128` ->
+///     reject; BE `len < 128` -> zero-pad to 128; LE requires `len == 128`
+///     exactly. `alt_bn128_versioned_g2_addition`: `len == 256` exactly,
+///     BE and LE alike (no padding branch exists for G2 at all).
+///   - `multiplication.rs` `alt_bn128_versioned_g1_multiplication`
+///     (`VersionedG1Multiplication::V1`, the SIMD-0222 length-check fix,
+///     which agave-4.2.0-beta.1-src/syscalls/src/lib.rs:2255-2268 hardcodes
+///     unconditionally -- there is no "V0 still live" branch to worry
+///     about): BE `len > 96` -> reject, BE `len < 96` -> zero-pad to 96; LE
+///     requires `len == 96` exactly. `alt_bn128_versioned_g2_multiplication`:
+///     `len == 160` exactly, BE and LE alike.
+///   - `pairing.rs`: `len % 192 != 0` -> reject (BE and LE alike); no
+///     padding (element count is meant to vary).
+///
+/// Returns `null` for "reject" (caller soft-returns `1`, matching Agave's
+/// `Err(InvalidInputData)` -> `Ok(1)` outer mapping). A non-null return
+/// EITHER aliases `in` directly (no padding needed) OR is a freshly
+/// `ic.allocator`-owned zero-padded copy the caller must free (compare
+/// `.ptr` against `in.ptr`, same convention as `stageIfAliasing`/`freeStaged`
+/// above).
+fn normalizeAltBn128GroupOpInput(
+    ic: *InvokeContext,
+    kind: Bn128GroupKind,
+    in: []const u8,
+    big_endian: bool,
+) SyscallError!?[]const u8 {
+    if (kind == .pairing) {
+        if (in.len % ALT_BN128_PAIRING_ELEMENT_SIZE != 0) return null;
+        return in;
+    }
+    const expected: usize = switch (kind) {
+        .g1_add => 128,
+        .g2_add => 256,
+        .g1_mul => 96,
+        .g2_mul => 160,
+        .pairing => unreachable,
+    };
+    // G2 (add or mul) is always exact-length, both endiannesses; G1 allows
+    // BE short-pad/long-reject, LE exact-length only.
+    const always_exact = (kind == .g2_add or kind == .g2_mul) or !big_endian;
+    if (always_exact) {
+        if (in.len != expected) return null;
+        return in;
+    }
+    if (in.len > expected) return null;
+    if (in.len == expected) return in;
+    const padded = ic.allocator.alloc(u8, expected) catch return error.M6_ConsumeOverflow;
+    @memset(padded, 0);
+    @memcpy(padded[0..in.len], in);
+    return padded;
+}
+
 fn solAltBn128GroupOp(ic: *InvokeContext, op: u64, in_addr: u64, in_len: u64, out_addr: u64, _: u64) SyscallError!u64 {
     traceEntry("sol_alt_bn128_group_op", ic, op, in_addr, in_len, out_addr, 0);
     // @prov:syscall.altbn128-group-op — big_endian = no LE bit.
@@ -1112,15 +1252,23 @@ fn solAltBn128GroupOp(ic: *InvokeContext, op: u64, in_addr: u64, in_len: u64, ou
 
     if (bn254.active_backend == .unported) return error.M6_AltBn128RequiresBn254ImplPort;
 
-    // (6) Run the op. FD validates input length internally (e.g. g1 add: >128→-1,
-    //     LE requires exact len; g1 mul V1 = 96B; pairing strict %192). FD -1 →
-    //     soft return 1; success → out written, return 0.
+    // (6) Run the op. Length-normalize FIRST (see normalizeAltBn128GroupOpInput's
+    //     doc comment -- zolcrypt does NOT validate input length itself, this
+    //     replicates Agave's exact per-op BE-pad/LE-exact/G2-exact/pairing-%192
+    //     rule), THEN alias-guard (a fuzzer may legally set in_addr == out_addr).
+    const normalized = try normalizeAltBn128GroupOpInput(ic, kind, in, big_endian) orelse {
+        traceExit("sol_alt_bn128_group_op", 1);
+        return 1; // wrong-length input → soft failure, tx continues with r0=1
+    };
+    defer if (normalized.ptr != in.ptr) ic.allocator.free(@constCast(normalized));
+    const in_staged = try stageIfAliasing(ic, out, normalized);
+    defer freeStaged(ic, in_staged, normalized);
     const ok = switch (kind) {
-        .g1_add => bn254.g1Add(out, in, big_endian),
-        .g1_mul => bn254.g1Mul(out, in, big_endian),
-        .g2_add => bn254.g2Add(out, in, big_endian),
-        .g2_mul => bn254.g2Mul(out, in, big_endian),
-        .pairing => bn254.pairing(out, in, big_endian),
+        .g1_add => bn254.g1Add(out, in_staged, big_endian),
+        .g1_mul => bn254.g1Mul(out, in_staged, big_endian),
+        .g2_add => bn254.g2Add(out, in_staged, big_endian),
+        .g2_mul => bn254.g2Mul(out, in_staged, big_endian),
+        .pairing => bn254.pairing(out, in_staged, big_endian),
     };
     if (!ok) {
         traceExit("sol_alt_bn128_group_op", 1);
@@ -1191,11 +1339,17 @@ fn solAltBn128Compress(ic: *InvokeContext, op: u64, in_addr: u64, in_len: u64, o
         return 1;
     }
 
+    // Alias guard: see stageIfAliasing's doc comment. Empirically confirmed
+    // load-bearing -- test-vectors/syscall/fixtures/alt_bn128/
+    // c16_6aaecc02f4cb3968.fix sets in_addr==out_addr for a g1_compress call
+    // and panicked `@memcpy arguments alias` before this fix.
+    const in_staged = try stageIfAliasing(ic, out, in);
+    defer freeStaged(ic, in_staged, in);
     const ok = switch (kind) {
-        .g1_compress => bn254.g1Compress(out, in, big_endian),
-        .g1_decompress => bn254.g1Decompress(out, in, big_endian),
-        .g2_compress => bn254.g2Compress(out, in, big_endian),
-        .g2_decompress => bn254.g2Decompress(out, in, big_endian),
+        .g1_compress => bn254.g1Compress(out, in_staged, big_endian),
+        .g1_decompress => bn254.g1Decompress(out, in_staged, big_endian),
+        .g2_compress => bn254.g2Compress(out, in_staged, big_endian),
+        .g2_decompress => bn254.g2Decompress(out, in_staged, big_endian),
     };
     if (!ok) {
         traceExit("sol_alt_bn128_compression", 1);
