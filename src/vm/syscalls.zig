@@ -99,6 +99,12 @@ pub const SyscallError = error{
     M6_NotRegistered,
     /// Memory translation failed — VM pointer outside any region or RO violation.
     M6_AccessViolation,
+    /// SIMD-0459 (`syscall_parameter_address_restrictions`) rejection: a
+    /// sysvar-getter's destination pointer landed in the account-input
+    /// region while the gate is active — agave-4.2.0-beta.1-src/syscalls/
+    /// src/sysvar.rs:27-33 `SyscallError::InvalidPointer`, NOT
+    /// `EbpfError::AccessViolation` (distinct error_kind: SYSCALL, not EBPF).
+    M6_InvalidPointer,
     /// Argument shape rejected before translation.
     M6_InvalidArgument,
     /// Feature gate is off; agave returns NotSupported for the same case.
@@ -1659,9 +1665,19 @@ fn sysvarGetGeneric(
     const cost = std.math.add(u64, CuCost.sysvar_base_cost, type_size) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
 
-    // SIMD-0459: var_addr in MM_INPUT region rejected when feature active.
-    // @prov:syscall.sysvar-getters — honoured preemptively to match upcoming activation.
-    if (var_addr >= memory.MM_INPUT_START) return error.M6_AccessViolation;
+    // sysvar-getters RC5 / quick-win #6 (CONFORMANCE-GAP-TRIAGE-PLAN-2026-07-17.md
+    // §2 rank 6): this guard was PREMATURE (applied unconditionally) and the
+    // WRONG error (AccessViolation instead of InvalidPointer). Agave's real
+    // `get_sysvar<T>` (agave-4.2.0-beta.1-src/syscalls/src/sysvar.rs:27-33)
+    // only rejects when `feature_set.syscall_parameter_address_restrictions`
+    // is ACTIVE (`ic.syscall_param_addr_restrict_active`, already threaded
+    // onto InvokeContext by every dispatch path), and returns
+    // `SyscallError::InvalidPointer` (kind=SYSCALL), not
+    // `EbpfError::AccessViolation` (kind=EBPF) -- confirmed by a decoded
+    // `get_clock/0c8369b560b0...572468.fix`: r1=0x400000020 (inside
+    // MM_INPUT_START), Agave SUCCEEDS (this fixture's feature list lacks the
+    // gate), Vexor unconditionally rejected with error=12/EBPF.
+    if (var_addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
 
     const dst = try translateMutSlice(ic, var_addr, type_size);
     const bytes = bytes_result catch return error.M6_SysvarNotPopulated;
@@ -1716,7 +1732,11 @@ fn solGetEpochSchedule(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _:
     const cost = std.math.add(u64, CuCost.sysvar_base_cost, PADDED_SIZE) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
 
-    if (addr >= memory.MM_INPUT_START) return error.M6_AccessViolation;
+    // sysvar-getters RC5 / quick-win #6 -- same fix + citation as
+    // `sysvarGetGeneric` above: gate on the feature actually being active
+    // (`ic.syscall_param_addr_restrict_active`) and raise
+    // `SyscallError::InvalidPointer`, not an unconditional AccessViolation.
+    if (addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
 
     const dst = try translateMutSlice(ic, addr, PADDED_SIZE);
     const wire = ic.sysvar_cache.getEpochScheduleBytes() catch return error.M6_SysvarNotPopulated;
@@ -1746,14 +1766,52 @@ fn solGetEpochSchedule(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _:
     return 0;
 }
 
+// sysvar-getters RC1 / quick-win #5 (CONFORMANCE-GAP-TRIAGE-PLAN-2026-07-17.md
+// §2 rank 5): Agave's `get_sysvar<T>` charges + copies `size_of::<T>()` --
+// the PADDED in-memory Rust struct size -- not the bincode WIRE size cached
+// here (`sysvar_cache_mod.RENT_SIZE`/`EPOCH_REWARDS_SIZE`). Rent's 3 fields
+// (u64 lamports_per_byte + [u8;8] exemption_threshold + u8 burn_percent,
+// solana-rent-4.2.0/src/lib.rs:26-35, `#[repr(C)]`) sum to 17 raw bytes;
+// struct align=8 (from the leading u64) rounds size_of::<Rent>() up to 24.
+// EpochRewards (solana-epoch-rewards-3.1.0/src/lib.rs:21-46,
+// `#[repr(C, align(16))]`: u64+u64+Hash[32]+u128+u64+u64+bool) sums to 81
+// raw bytes; the explicit align(16) rounds size_of::<EpochRewards>() up to
+// 96. Neither struct has an INTERNAL padding gap between fields (unlike
+// EpochSchedule's real gap after `warmup`, fixed just above) -- both are a
+// straight copy of the existing wire bytes plus a trailing zero-fill, not a
+// field-by-field reshape. Confirmed by `get_rent/da9106de091b...572757.fix`:
+// `cu_avail` was off by exactly +7 (17 vs 24) on all 8 get_rent cu-mismatch
+// fixtures.
 fn solGetRent(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _: u64) SyscallError!u64 {
     traceEntry("sol_get_rent_sysvar", ic, addr, 0, 0, 0, 0);
-    return sysvarGetGeneric(ic, ic.sysvar_cache.getRentBytes(), addr, sysvar_cache_mod.RENT_SIZE);
+
+    const PADDED_SIZE: u64 = 24;
+    const cost = std.math.add(u64, CuCost.sysvar_base_cost, PADDED_SIZE) catch return error.M6_InvalidArgument;
+    ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
+    if (addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
+
+    const dst = try translateMutSlice(ic, addr, PADDED_SIZE);
+    const wire = ic.sysvar_cache.getRentBytes() catch return error.M6_SysvarNotPopulated;
+    if (wire.len < sysvar_cache_mod.RENT_SIZE) return error.M6_SysvarNotPopulated;
+    @memcpy(dst[0..sysvar_cache_mod.RENT_SIZE], wire[0..sysvar_cache_mod.RENT_SIZE]);
+    @memset(dst[sysvar_cache_mod.RENT_SIZE..PADDED_SIZE], 0);
+    return 0;
 }
 
 fn solGetEpochRewards(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _: u64) SyscallError!u64 {
     traceEntry("sol_get_epoch_rewards_sysvar", ic, addr, 0, 0, 0, 0);
-    return sysvarGetGeneric(ic, ic.sysvar_cache.getEpochRewardsBytes(), addr, sysvar_cache_mod.EPOCH_REWARDS_SIZE);
+
+    const PADDED_SIZE: u64 = 96;
+    const cost = std.math.add(u64, CuCost.sysvar_base_cost, PADDED_SIZE) catch return error.M6_InvalidArgument;
+    ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
+    if (addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
+
+    const dst = try translateMutSlice(ic, addr, PADDED_SIZE);
+    const wire = ic.sysvar_cache.getEpochRewardsBytes() catch return error.M6_SysvarNotPopulated;
+    if (wire.len < sysvar_cache_mod.EPOCH_REWARDS_SIZE) return error.M6_SysvarNotPopulated;
+    @memcpy(dst[0..sysvar_cache_mod.EPOCH_REWARDS_SIZE], wire[0..sysvar_cache_mod.EPOCH_REWARDS_SIZE]);
+    @memset(dst[sysvar_cache_mod.EPOCH_REWARDS_SIZE..PADDED_SIZE], 0);
+    return 0;
 }
 
 fn solGetLastRestartSlot(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _: u64) SyscallError!u64 {
@@ -1788,7 +1846,14 @@ fn solGetSysvar(
         return error.M6_InvalidArgument, buf_cost) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
 
-    if (var_addr >= memory.MM_INPUT_START) return error.M6_AccessViolation;
+    // Same RC5 / quick-win #6 defect class as `sysvarGetGeneric`/
+    // `solGetEpochSchedule` above (this fn is SIMD-0127's generic getter,
+    // gated by the SAME `syscall_parameter_address_restrictions` feature per
+    // agave-4.2.0-beta.1-src/syscalls/src/sysvar.rs:213-219's `SyscallGetSysvar`)
+    // -- was unconditional + wrong error type (AccessViolation instead of
+    // InvalidPointer). This single call site accounts for the bulk of the
+    // `sol_get_sysvar` directory's our_bug count (108/246 baseline).
+    if (var_addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
 
     const var_dst = try translateMutSlice(ic, var_addr, length);
     const id_ptr = try translateType(ic, [32]u8, sysvar_id_addr);
@@ -1811,66 +1876,92 @@ fn solGetSysvar(
 
 fn solAllocFree(ic: *InvokeContext, size: u64, free_addr: u64, _: u64, _: u64, _: u64) SyscallError!u64 {
     traceEntry("sol_alloc_free_", ic, size, free_addr, 0, 0, 0);
-    ic.consumeCompute(CuCost.syscall_base_cost) catch return error.M6_ConsumeOverflow;
 
-    // sol_alloc_free_ semantics (per agave's BumpAllocator + Solana SDK
-    // entrypoint heap layout):
+    // NOTE (found while landing RC4 below, not itself in the triage plan):
+    // this used to charge `CuCost.syscall_base_cost` (100) here unconditionally.
+    // `SyscallAllocFree::rust` (agave-4.2.0-beta.1-src/syscalls/src/lib.rs:
+    // 788-815, read in full) has NO `consume_compute_meter`/cost call
+    // anywhere in its body, and `EbpfVm::invoke_function`
+    // (solana-sbpf-0.21.x vm.rs, the same direct-dispatch entry point this
+    // conformance harness and Agave's own both use) charges nothing on the
+    // VM side either -- so Agave's real cost for this syscall is exactly
+    // ZERO. The unconditional 100-CU charge was silently masked pre-fix
+    // because the classifier's r0 check short-circuits before it ever
+    // reaches the cu_avail comparison (`syscall_run.zig` classify(),
+    // r0-mismatch returns before cu_avail is examined) -- it only surfaced
+    // once RC4's r0 fix (below) let these fixtures reach that check
+    // (`expected cu_avail` was consistently +100 over `actual` on all 10
+    // alloc_free fixtures post-RC4). Removed to match Agave exactly.
     //
-    //   - free_addr != 0: free is a no-op; bump allocator never reclaims.
-    //     Return 0 (NULL).
-    //   - free_addr == 0: allocate `size` bytes, downward-bump from the top
-    //     of the heap region. The 8-byte position counter lives at
-    //     heap[0..8] (vm_addr MM_HEAP_START). When the counter is zero
-    //     (unused/initialized state), interpret as heap_start + heap_len.
-    //     Subtract size, align down to 8 bytes, write back, return the
-    //     aligned address.
-    //   - On exhaustion (would overlap the position counter), return 0.
+    // sysvar-getters RC4 / quick-win #8 (CONFORMANCE-GAP-TRIAGE-PLAN-2026-07-17.md
+    // §2 rank 8): sol_alloc_free_ semantics --
+    // agave-4.2.0-beta.1-src/syscalls/src/lib.rs:788-815 (`SyscallAllocFree::
+    // rust`) dispatching into program-runtime/src/invoke_context.rs:132-158
+    // (`BpfAllocator::alloc`):
     //
-    // Without this real implementation, programs deployed before
+    //   - free_addr != 0: free is UNIMPLEMENTED; always returns 0 (Agave
+    //     never reclaims -- `lib.rs:811-813`, the `else` arm).
+    //   - free_addr == 0: allocate `size` bytes, bumping `ic.heap_alloc_pos`
+    //     UPWARD from 0. `bytes_to_align = pos.align_offset(align)`;
+    //     `addr = MM_HEAP_START + pos + bytes_to_align`; THEN
+    //     `pos = pos + bytes_to_align + size`. `align` is
+    //     BPF_ALIGN_OF_U128 (Solana's BPF target redefines this to 8, not
+    //     Rust's natural 16) when `check_aligned`, else 1 -- this harness
+    //     always aligned-ABI, so ALIGN=8 unconditionally.
+    //   - On exhaustion (`pos + bytes_to_align + size > heap_max`), return 0.
+    //
+    // PRIOR BUG (found via a decoded `alloc_free/a6faf3a294...573766.fix` +
+    // 9 siblings): this implementation stored the position counter AT
+    // heap[0..8] and bumped DOWNWARD from the top of the heap -- backwards
+    // from Agave, and observable at the syscall boundary: every real
+    // conformance fixture's expected r0 is the CONSTANT `heap_start`
+    // (0x300000000) regardless of `size` (all 10 fixtures are a single,
+    // fresh call -- `pos` starts at 0), which only an upward bump from 0
+    // produces. Fix also moves the counter OFF heap bytes entirely (onto
+    // `ic.heap_alloc_pos`, a new host-side InvokeContext field -- see that
+    // field's own doc comment) since Agave's `pos` is never heap-resident;
+    // storing it at heap[0..8] would have corrupted `effects.heap`'s
+    // byte-for-byte comparison the moment r0 started matching (heap[0..8]
+    // would read back as the bump counter instead of Agave's untouched
+    // program-visible zeros).
+    //
+    // Without a real implementation, programs deployed before
     // `disable_deploy_of_alloc_free_syscall` activated (most Anchor 0.x +
     // Jito tip-payment) panic at instruction 57 with "Error: memory
     // allocation failed, out of memory" — the message Rust's allocator
     // error handler emits when alloc returns NULL.
     if (free_addr != 0) {
         traceExit("sol_alloc_free_", 0);
-        return 0; // free is a no-op
+        return 0; // free is unimplemented -- always returns 0.
     }
 
     const HEAP_START: u64 = memory.MM_HEAP_START;
-    const HEAP_LEN: u64 = 32 * 1024; // matches v2_dispatch.zig:688 heap allocation
-    const POS_PTR_SIZE: u64 = 8;
-    const ALIGN: u64 = 8;
+    const HEAP_LEN: u64 = ic.heap_size; // tx-wide heap_max, agave BpfAllocator::new(heap_max)
+    const ALIGN: u64 = 8; // BPF_ALIGN_OF_U128 -- Solana's BPF target redefines this to 8, not 16
 
-    // Read the 8-byte position counter at heap[0..8].
-    const pos_ptr = translateMutType(ic, u64, HEAP_START) catch {
-        std.log.err("[V2-ALLOC-DIAG] size={d} TRANSLATE_FAIL ret=0", .{size});
+    const pos = ic.heap_alloc_pos;
+    const align_offset = (ALIGN - (pos % ALIGN)) % ALIGN;
+    const aligned_pos = std.math.add(u64, pos, align_offset) catch {
+        std.log.debug("[V2-ALLOC-DIAG] size={d} pos={d} OOM_align_overflow ret=0", .{ size, pos });
         traceExit("sol_alloc_free_", 0);
-        return 0; // can't access heap → return NULL (panic-equivalent)
+        return 0;
     };
-    var pos = pos_ptr.*;
-    const pos_initial = pos;
-    if (pos == 0) pos = HEAP_START + HEAP_LEN;
-
-    // Saturating subtract size + align down.
-    if (pos < size) {
-        std.log.err("[V2-ALLOC-DIAG] size={d} pos=0x{x} OOM_underflow ret=0", .{ size, pos });
+    const end_pos = std.math.add(u64, aligned_pos, size) catch {
+        std.log.debug("[V2-ALLOC-DIAG] size={d} pos={d} OOM_size_overflow ret=0", .{ size, pos });
+        traceExit("sol_alloc_free_", 0);
+        return 0;
+    };
+    if (end_pos > HEAP_LEN) {
+        std.log.debug("[V2-ALLOC-DIAG] size={d} pos={d} heap_len={d} OOM_exhausted ret=0", .{ size, pos, HEAP_LEN });
         traceExit("sol_alloc_free_", 0);
         return 0;
     }
-    var new_pos = pos - size;
-    new_pos &= ~(ALIGN - 1);
 
-    // Reserve the first POS_PTR_SIZE bytes for the counter itself.
-    if (new_pos < HEAP_START + POS_PTR_SIZE) {
-        std.log.err("[V2-ALLOC-DIAG] size={d} pos=0x{x} OOM_overlap ret=0", .{ size, pos });
-        traceExit("sol_alloc_free_", 0);
-        return 0; // OOM
-    }
-
-    pos_ptr.* = new_pos;
-    std.log.err("[V2-ALLOC-DIAG] size={d} pos_initial=0x{x} pos=0x{x} new_pos=0x{x} OK", .{ size, pos_initial, pos, new_pos });
-    traceExit("sol_alloc_free_", new_pos);
-    return new_pos;
+    ic.heap_alloc_pos = end_pos;
+    const addr = HEAP_START + aligned_pos;
+    std.log.debug("[V2-ALLOC-DIAG] size={d} pos={d} aligned_pos={d} new_pos={d} addr=0x{x} OK", .{ size, pos, aligned_pos, end_pos, addr });
+    traceExit("sol_alloc_free_", addr);
+    return addr;
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

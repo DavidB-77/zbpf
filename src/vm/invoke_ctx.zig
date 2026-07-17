@@ -252,6 +252,27 @@ pub const InvokeContext = struct {
     /// CPI level in cpi.zig's recursiveExecute).
     heap_size: u32 = 32768,
 
+    /// sysvar-getters RC4 / quick-win #8 (CONFORMANCE-GAP-TRIAGE-PLAN-2026-07-17.md
+    /// §2 rank 8): `sol_alloc_free_`'s bump-allocator position, matching
+    /// Agave's `BpfAllocator.pos` (program-runtime/src/invoke_context.rs:
+    /// 132-158) -- HOST-SIDE state, bumped UPWARD from 0 on each `alloc()`
+    /// call (`addr = MM_HEAP_START + pos`, then `pos += align_offset + size`),
+    /// NEVER read from or written into heap memory itself. Defaults to 0,
+    /// matching Agave's `BpfAllocator::new(len)` (`pos: 0`) being constructed
+    /// fresh at every `set_memory_context_abi_v1` call -- i.e. once per
+    /// top-level dispatch (this field's own default covers that case exactly,
+    /// since a fresh `InvokeContext.init()` is exactly one top-level
+    /// dispatch's worth of state here) AND once per CPI frame in Agave (a
+    /// KNOWN, disclosed gap: zbpf's `cpi.zig` reuses the SAME `InvokeContext`
+    /// pointer across nested CPI frames without resetting this field, so a
+    /// program that calls the deprecated `sol_alloc_free_` syscall from
+    /// inside a CPI would not get Agave's fresh-per-frame `pos=0` -- same
+    /// documented tx-wide-not-per-frame category as `heap_size` above, this
+    /// syscall itself is deployment-gated OFF today, and no fixture in the
+    /// conformance corpus exercises the nested-CPI case). See `solAllocFree`
+    /// (syscalls.zig) for the fix this field enables.
+    heap_alloc_pos: u64 = 0,
+
     /// Bound by the caller; this slice does not own/dispatch nested instrs.
     /// Wave 4 wiring will populate.
     feature_active: ?*const fn (ctx: *InvokeContext, pubkey: Pubkey32) bool = null,
