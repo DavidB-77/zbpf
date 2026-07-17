@@ -87,7 +87,24 @@ pub const Error = error{
     M9_ZkElGamalProof_InvalidAccountData,
     M9_ZkElGamalProof_InvalidAccountOwner,
     M9_ZkElGamalProof_AccountAlreadyInitialized,
-    M9_ZkElGamalProof_AccountNotWritable,
+    // Conformance M2.2: `AccountNotWritable` used to be ONE name shared by
+    // two call sites that need two DIFFERENT real Agave ordinals -- split
+    // per `BorrowedInstructionAccount::can_data_be_changed` (DATA writes,
+    // transaction-context/src/instruction_accounts.rs:338-348,
+    // ReadonlyDataModified) vs `::set_lamports` (LAMPORT moves, same file
+    // :120-141, ReadonlyLamportChange -- the exact same primitive
+    // system_program.zig's `setLamports` mirrors). Verified against
+    // agave-4.3.0-alpha.1-src/programs/zk-elgamal-proof/src/lib.rs
+    // directly: `process_verify_proof`'s context-state-creation tail calls
+    // `set_data_from_slice` (-> can_data_be_resized -> can_data_be_changed,
+    // ReadonlyDataModified); `process_close_proof_context` calls
+    // `checked_add_lamports`/`set_lamports(0)` (ReadonlyLamportChange).
+    M9_ZkElGamalProof_ReadonlyDataModified,
+    M9_ZkElGamalProof_ReadonlyLamportChange,
+    // `checked_add_lamports`'s own `.ok_or(InstructionError::
+    // ArithmeticOverflow)` (process_close_proof_context's credit step) --
+    // previously miscategorized as InvalidInstructionData.
+    M9_ZkElGamalProof_ArithmeticOverflow,
     M9_ZkElGamalProof_MissingRequiredSignature,
     M9_ZkElGamalProof_UninitializedAccount,
     M9_ZkElGamalProof_ProofVerificationFailed,
@@ -254,7 +271,7 @@ fn processVerifyProof(ctx: *InvokeContext, ix_data: []const u8, comptime Data: t
         if (proof_ctx.data.len != @sizeOf(State))
             return error.M9_ZkElGamalProof_InvalidAccountData;
         if (!proof_ctx.is_writable)
-            return error.M9_ZkElGamalProof_AccountNotWritable;
+            return error.M9_ZkElGamalProof_ReadonlyDataModified;
         // in-place overwrite (account is pre-sized exactly; do NOT realloc).
         @memcpy(proof_ctx.data, std.mem.asBytes(&state));
     }
@@ -282,12 +299,22 @@ fn processCloseContextState(ctx: *InvokeContext) Error!void {
     if (!std.mem.eql(u8, &meta.context_state_authority, &owner_key))
         return error.M9_ZkElGamalProof_InvalidAccountOwner;
 
-    if (!proof_ctx.is_writable or !dest.is_writable)
-        return error.M9_ZkElGamalProof_AccountNotWritable;
-
-    // move all lamports ctx -> dest (sum preserved => per-instr lamport invariant holds).
+    // Conformance M2.2: real Agave credits `dest` FIRST (checked_add_lamports
+    // -> set_lamports, own writable check), THEN zeroes `proof_ctx`
+    // (set_lamports(0), its OWN separate writable check) -- see
+    // process_close_proof_context lines 166-168. The previous upfront
+    // combined `!proof_ctx.is_writable or !dest.is_writable` check ran
+    // before EITHER mutation, so a non-writable `proof_ctx` (dest still
+    // writable) never credited `dest` at all -- diverging from Agave's real
+    // partial-mutation state on this exact failure (dest DOES get credited
+    // before the zero-out step fails). Byte-level verified against
+    // zk_sdk/b78302c6...507136.fix (proof_ctx marked non-writable, dest
+    // writable: expected dest lamports DOUBLED, proof_ctx UNCHANGED,
+    // result=ReadonlyLamportChange).
+    if (!dest.is_writable) return error.M9_ZkElGamalProof_ReadonlyLamportChange;
     dest.lamports = std.math.add(u64, dest.lamports, proof_ctx.lamports) catch
-        return error.M9_ZkElGamalProof_InvalidInstructionData;
+        return error.M9_ZkElGamalProof_ArithmeticOverflow;
+    if (!proof_ctx.is_writable) return error.M9_ZkElGamalProof_ReadonlyLamportChange;
     proof_ctx.lamports = 0;
     // shrink data to 0 (mirror system_program resize idiom: alloc+assign).
     proof_ctx.data = ctx.allocator.alloc(u8, 0) catch return error.M9_ZkElGamalProof_OutOfMemory;
@@ -337,6 +364,32 @@ test "M9 zk_elgamal: CloseContextState without accounts => NotEnoughAccounts" {
     try h.pushFrame(0, &.{});
     defer h.popFrame();
     try t.expectError(error.M9_ZkElGamalProof_NotEnoughAccounts, execute(h.ctx, &[_]u8{0}));
+}
+
+test "M9 zk_elgamal: CloseContextState credits `dest` BEFORE checking proof_ctx writability (real Agave partial-mutation order)" {
+    // Conformance M2.2, byte-level verified against zk_sdk/b78302c6...
+    // 507136.fix: proof_ctx (index 0) is marked non-writable in this
+    // fixture; dest (index 1) IS writable. Real Agave credits dest FIRST
+    // (checked_add_lamports), THEN fails zeroing proof_ctx (set_lamports(0)
+    // on a non-writable account) -- so the correct partial-mutation state
+    // on this failure is "dest credited, proof_ctx UNCHANGED", not "neither
+    // touched" (the pre-fix upfront combined writable check's behavior).
+    const t = std.testing;
+    const authority_pk = [_]u8{0x33} ** 32;
+    const meta = ProofContextStateMeta{ .context_state_authority = authority_pk, .proof_type = .zero_ciphertext };
+    var h = try Harness.init(t.allocator, 10_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1_000_000, .data_len = @sizeOf(ProofContextStateMeta), .owner = ZK_ELGAMAL_PROOF_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = [_]u8{0x02} ** 32, .lamports = 1_000_000, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = authority_pk, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, std.mem.asBytes(&meta));
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    try t.expectError(error.M9_ZkElGamalProof_ReadonlyLamportChange, execute(h.ctx, &[_]u8{0}));
+    try t.expectEqual(@as(u64, 2_000_000), h.ctx.tx.accounts[1].lamports); // dest WAS credited
+    try t.expectEqual(@as(u64, 1_000_000), h.ctx.tx.accounts[0].lamports); // proof_ctx UNCHANGED (zero-out never ran)
 }
 
 test "M9 zk_elgamal: OutOfCompute when meter below arm cost" {
