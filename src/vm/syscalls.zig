@@ -867,8 +867,15 @@ fn solCurveGroupOp(ic: *InvokeContext, curve_id_raw: u64, op_raw: u64, left_addr
         // operand order). On success: 96-byte out + r0=0; soft fail → 1.
         .bls12_381_g1_be, .bls12_381_g1_le => {
             const endianness: bls12_381.Endianness = if (curve_id == .bls12_381_g1_le) .le else .be;
-            const out_slice = try translateMutSlice(ic, out_addr, 96);
             var out: [96]u8 = undefined;
+            // Translate the output pointer ONLY on success -- matches
+            // syscalls/src/lib.rs's BLS12_381_G1 group_op arms exactly
+            // (translate_mut! lives inside each `if let Some(result_point)`,
+            // AFTER CU consume + left/right translate + the math). Earlier
+            // zbpf code translated out_addr up front, before CU charge and
+            // before operand decode -- a real divergence from Agave whenever
+            // out_addr is unmapped/unaligned but the op legitimately
+            // soft-fails (Agave never touches result_addr on that path).
             const ok = switch (op) {
                 .add => blk: {
                     ic.consumeCompute(CuCost.bls12_381_g1_add_cost) catch return error.M6_ConsumeOverflow;
@@ -893,6 +900,7 @@ fn solCurveGroupOp(ic: *InvokeContext, curve_id_raw: u64, op_raw: u64, left_addr
                 traceExit("sol_curve_group_op", 1);
                 return 1;
             }
+            const out_slice = try translateMutSlice(ic, out_addr, 96);
             @memcpy(out_slice[0..96], &out);
             traceExit("sol_curve_group_op", 0);
             return 0;
@@ -900,8 +908,8 @@ fn solCurveGroupOp(ic: *InvokeContext, curve_id_raw: u64, op_raw: u64, left_addr
         // BLS12-381 G2. @prov:syscall.curve-ops — same shape, 192-byte points.
         .bls12_381_g2_be, .bls12_381_g2_le => {
             const endianness: bls12_381.Endianness = if (curve_id == .bls12_381_g2_le) .le else .be;
-            const out_slice = try translateMutSlice(ic, out_addr, 192);
             var out: [192]u8 = undefined;
+            // Same out-addr-only-on-success reordering as the G1 arm above.
             const ok = switch (op) {
                 .add => blk: {
                     ic.consumeCompute(CuCost.bls12_381_g2_add_cost) catch return error.M6_ConsumeOverflow;
@@ -926,6 +934,7 @@ fn solCurveGroupOp(ic: *InvokeContext, curve_id_raw: u64, op_raw: u64, left_addr
                 traceExit("sol_curve_group_op", 1);
                 return 1;
             }
+            const out_slice = try translateMutSlice(ic, out_addr, 192);
             @memcpy(out_slice[0..192], &out);
             traceExit("sol_curve_group_op", 0);
             return 0;
@@ -1000,13 +1009,15 @@ fn solCurveDecompress(ic: *InvokeContext, curve_id_raw: u64, point_addr: u64, ou
         .bls12_381_g1_be, .bls12_381_g1_le => {
             ic.consumeCompute(CuCost.bls12_381_g1_decompress_cost) catch return error.M6_ConsumeOverflow;
             const compressed = try translateType(ic, [48]u8, point_addr);
-            const out_slice = try translateMutSlice(ic, out_addr, 96);
             const endianness: bls12_381.Endianness = if (curve_id == .bls12_381_g1_le) .le else .be;
             var out: [96]u8 = undefined;
             if (!bls12_381.g1Decompress(compressed, endianness, &out)) {
                 traceExit("sol_curve_decompress", 1);
                 return 1;
             }
+            // out_addr translated ONLY on success (syscalls/src/lib.rs's
+            // translate_mut! lives inside `if let Some(affine_point)`).
+            const out_slice = try translateMutSlice(ic, out_addr, 96);
             @memcpy(out_slice[0..96], &out);
             traceExit("sol_curve_decompress", 0);
             return 0;
@@ -1015,13 +1026,13 @@ fn solCurveDecompress(ic: *InvokeContext, curve_id_raw: u64, point_addr: u64, ou
         .bls12_381_g2_be, .bls12_381_g2_le => {
             ic.consumeCompute(CuCost.bls12_381_g2_decompress_cost) catch return error.M6_ConsumeOverflow;
             const compressed = try translateType(ic, [96]u8, point_addr);
-            const out_slice = try translateMutSlice(ic, out_addr, 192);
             const endianness: bls12_381.Endianness = if (curve_id == .bls12_381_g2_le) .le else .be;
             var out: [192]u8 = undefined;
             if (!bls12_381.g2Decompress(compressed, endianness, &out)) {
                 traceExit("sol_curve_decompress", 1);
                 return 1;
             }
+            const out_slice = try translateMutSlice(ic, out_addr, 192);
             @memcpy(out_slice[0..192], &out);
             traceExit("sol_curve_decompress", 0);
             return 0;
@@ -1061,7 +1072,6 @@ fn solCurvePairingMap(ic: *InvokeContext, curve_id_raw: u64, num_pairs: u64, g1_
     // num_pairs==0 → zero-length translation (allowed).
     const g1_bytes = try translateConstSlice(ic, g1_addr, num_pairs *| 96);
     const g2_bytes = try translateConstSlice(ic, g2_addr, num_pairs *| 192);
-    const out_slice = try translateMutSlice(ic, out_addr, bls12_381.GT_SIZE);
 
     var out: [bls12_381.GT_SIZE]u8 = undefined;
     // pairing.rs: num_pairs>8 OR any decode failure → None → Ok(1); n==0 →
@@ -1070,6 +1080,14 @@ fn solCurvePairingMap(ic: *InvokeContext, curve_id_raw: u64, num_pairs: u64, g1_
         traceExit("sol_curve_pairing_map", 1);
         return 1;
     }
+    // result_addr translated ONLY on success -- syscalls/src/lib.rs's
+    // translate_mut! for the pairing result lives inside
+    // `if let Some(gt_element) = bls12_381_pairing_map(...)`, AFTER the
+    // math, not before. Previously zbpf translated out_addr up front,
+    // diverging from Agave whenever result_addr was unmapped/unaligned but
+    // the pairing legitimately soft-fails (num_pairs>8 or a bad point) --
+    // Agave never touches result_addr on that path.
+    const out_slice = try translateMutSlice(ic, out_addr, bls12_381.GT_SIZE);
     @memcpy(out_slice[0..bls12_381.GT_SIZE], &out);
     traceExit("sol_curve_pairing_map", 0);
     return 0;

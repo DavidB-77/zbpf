@@ -20,6 +20,25 @@ pub fn build(b: *std.Build) void {
     });
     crypto_shim.addImport("zolcrypt", zolcrypt_mod);
 
+    // BLS12-381 (SIMD-0388) is real here now (M5, 2026-07-17), not the old
+    // M1 stub -- src/crypto/bls12_381_syscall.zig calls the vendored blst C
+    // (byte-identical copy of the live tree's vendor/blst; same recipe as
+    // that tree's `bls_pop` module: include path + server.c + assembly.S +
+    // linkLibC, attached ONCE to crypto_shim so it propagates to every
+    // consumer transitively -- do NOT re-attach to zbpf/lib/tests below,
+    // that double-links duplicate blst symbols (see live tree's build.zig
+    // comment near its `test_replay_siblings` target for the same warning).
+    crypto_shim.link_libc = true;
+    crypto_shim.addIncludePath(b.path("vendor/blst/bindings"));
+    crypto_shim.addCSourceFile(.{
+        .file = b.path("vendor/blst/src/server.c"),
+        .flags = &.{ "-D__BLST_PORTABLE__", "-fno-builtin", "-Wno-unused-command-line-argument" },
+    });
+    crypto_shim.addCSourceFile(.{
+        .file = b.path("vendor/blst/build/assembly.S"),
+        .flags = &.{"-D__BLST_PORTABLE__"},
+    });
+
     // ── Public `zbpf` library module ─────────────────────────────────────────
     const zbpf = b.addModule("zbpf", .{
         .root_source_file = b.path("src/root.zig"),
