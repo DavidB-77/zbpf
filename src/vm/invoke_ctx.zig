@@ -348,6 +348,37 @@ pub const InvokeContext = struct {
     /// executed and succeeded.
     create_account_allow_prefund_active: bool = false,
 
+    /// SIMD-0232 custom_commission_collector. Verified against
+    /// agave-4.2.0-beta.1-src/programs/vote/src/vote_state/mod.rs:787-791
+    /// (`update_validator_identity`): "Before SIMD-0232,
+    /// block_revenue_collector is always synced with node_pubkey" -- when
+    /// this gate is INACTIVE (default), `UpdateValidatorIdentity` force-syncs
+    /// `block_revenue_collector` to the new node pubkey as a side effect;
+    /// when active, the collector can be set independently (via the separate
+    /// `UpdateCommissionCollector` instruction, not yet implemented -- see
+    /// `vote_program.zig`'s module doc). Default false, matching every other
+    /// SIMD gate on this struct. Conformance M4 pass.
+    vote_custom_commission_collector_active: bool = false,
+    /// SIMD-0249 delay_commission_updates. Verified against
+    /// agave-4.2.0-beta.1-src/programs/vote/src/vote_processor.rs
+    /// (`UpdateCommission` dispatch arm comment): "Disable the commission
+    /// update rule after the 'delay commission update' feature is
+    /// activated because it imposes a minimum delay of one full epoch
+    /// before the new commission rate takes effect." When active,
+    /// `UpdateCommission`'s epoch-midpoint throttle (`is_commission_update_
+    /// allowed`) never fires. Default false. Conformance M4 pass.
+    vote_delay_commission_updates_active: bool = false,
+    /// SIMD-0387 bls_pubkey_management_in_vote_account. Verified against
+    /// agave-4.2.0-beta.1-src/programs/vote/src/vote_state/mod.rs:701-705
+    /// (`authorize`'s `VoteAuthorize::Voter` arm) and :732-735
+    /// (`VoteAuthorize::VoterWithBLS`'s own gate check). Gates whether an
+    /// authorize instruction may touch a vote account's BLS pubkey field at
+    /// all. Default false. Conformance M4 pass -- real BLS proof-of-
+    /// possession verification is NOT implemented when this gate is active
+    /// (0 corpus fixtures observed exercising that path; see
+    /// `vote_program.zig`'s module doc for the disclosed scope limit).
+    vote_bls_pubkey_management_active: bool = false,
+
     /// (M6 RFC `RFC-invoke-ctx-syscall-bindings.md`) Active memory map for
     /// syscall pointer translation. `*anyopaque` to break the otherwise
     /// circular dep `invoke_ctx ⇄ memory`. Bound by the interpreter

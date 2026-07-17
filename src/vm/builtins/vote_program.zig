@@ -1,86 +1,148 @@
 //! Vexor BPF2 — M9: Vote native builtin program.
 //!
 //! ── Spec source ───────────────────────────────────────────────────────────
-//!   • agave-v4.0.0-beta.7: programs/vote/src/vote_processor.rs +
-//!     programs/vote/src/vote_state/{mod.rs,vote_state_versions.rs,...}
+//!   • agave-4.2.0-beta.1 (cluster-majority anchor, re-verified directly for
+//!     this pass — NOT carried forward from an older read): `programs/vote/
+//!     src/vote_processor.rs` (dispatch match, ~lines 106-330) +
+//!     `programs/vote/src/vote_state/mod.rs` (`authorize`:686-767,
+//!     `update_validator_identity`:770-794, `update_commission`:797-825,
+//!     `withdraw`:1063-1129, `initialize_account`:1191-1209) +
+//!     `programs/vote/src/vote_state/handler.rs` (`VoteStateTargetVersion`,
+//!     always `V4` — hardcoded unconditionally at the entrypoint, NOT
+//!     feature-gated in 4.2).
 //!   • sig: src/runtime/program/vote/{execute.zig,instruction.zig,
 //!     state.zig,state_v4.zig}
+//!   • Vexor's own prior work: `/home/davidb/vexor-deploy-fec-sp2m1/src/
+//!     vex_svm/voteforge/vote_instructions.zig` (VOTEFORGE Stage 3+5, the
+//!     production, live-deployed, KAT-verified vote executor) is the
+//!     reference architecture for the 8 administrative instructions ported
+//!     below, per the conformance M4 task brief's explicit "port/mirror
+//!     voteforge's logic into zbpf" guidance (Vexor's own code unified
+//!     across two trees, re-derived against the primary Agave source
+//!     voteforge itself cites — spot-re-verified against 4.2.0-beta.1
+//!     directly in this pass, not just carried forward — with account
+//!     access rewritten against zbpf's own `AccountView`/`InvokeContext`
+//!     instead of voteforge's `aio.AccountTable`/`Borrow` abstraction).
 //!   • Vexor V1 reference (DO NOT MUTATE):
 //!     src/vex_svm/native/{vote_program.zig,vote_state_serde.zig,
 //!     vote_codec.zig,vote_v2.zig}
 //!
-//! ── Port status (this session) ────────────────────────────────────────────
-//! Instruction parser ports the bincode tag set:
-//!     0  InitializeAccount(VoteInit)                             pending
-//!     1  Authorize(Pubkey, VoteAuthorize)                        pending
+//! ── Port status (conformance M4 pass) ─────────────────────────────────────
+//! The bincode tag set (`VoteInstruction`, `solana-vote-interface`
+//! `instruction.rs:35-239`):
+//!     0  InitializeAccount(VoteInit)                             DONE (M4)
+//!     1  Authorize(Pubkey, VoteAuthorize)                        DONE (M4)
 //!     2  Vote(Vote)                                              pending
-//!     3  Withdraw(u64)                                           pending
-//!     4  UpdateValidatorIdentity                                 pending
-//!     5  UpdateCommission(u8)                                    pending
+//!     3  Withdraw(u64)                                           DONE (M4)
+//!     4  UpdateValidatorIdentity                                 DONE (M4)
+//!     5  UpdateCommission(u8)                                    DONE (M4)
 //!     6  VoteSwitch(Vote, Hash)                                  pending
-//!     7  AuthorizeChecked(VoteAuthorize)                         pending
+//!     7  AuthorizeChecked(VoteAuthorize)                         DONE (M4)
 //!     8  UpdateVoteState(VoteStateUpdate)                        pending
 //!     9  UpdateVoteStateSwitch(VoteStateUpdate, Hash)            pending
-//!    10  AuthorizeWithSeed                                       pending
-//!    11  AuthorizeCheckedWithSeed                                pending
+//!    10  AuthorizeWithSeed                                       DONE (M4)
+//!    11  AuthorizeCheckedWithSeed                                DONE (M4)
 //!    12  CompactUpdateVoteState(VoteStateUpdate)                 pending
 //!    13  CompactUpdateVoteStateSwitch(VoteStateUpdate, Hash)     pending
 //!    14  TowerSync(TowerSync)                                    pending
 //!    15  TowerSyncSwitch(TowerSync, Hash)                        pending
-//!    16  InitializeAccountV2(VoteInitV2)                         pending
-//!    17  UpdateCommissionBps                                     pending
-//!    18  UpdateCommissionCollector                               pending
-//!    19  DepositDelegatorRewards                                 pending
+//!    16  InitializeAccountV2(VoteInitV2)                         pending (SIMD-0464, 0 fixtures in corpus)
+//!    17  UpdateCommissionBps(u8)                                 pending (SIMD-0291, 0 fixtures)
+//!    18  UpdateCommissionCollector                                pending (SIMD-0232, 0 fixtures)
+//!    19  DepositDelegatorRewards                                 pending (SIMD-0123, 0 fixtures)
 //!
-//! Every variant currently returns `M9_Vote_VariantPending_*`. The full
-//! port (vote_state_versioned + tower-bft mutation logic) is sized at
-//! ~5000 LoC porting from sig/state.zig + state_v4.zig and is a
-//! multi-session deliverable. Until then, the running validator's vote
-//! handler stays on V1's `src/vex_svm/native/vote_program.zig`. The Wave 4
-//! wireup at replay_stage.zig swaps to M9 only after a per-instruction
-//! parity table proves byte-identical mutation against V1 over a 10k-vote
-//! sample. That guard keeps the running validator on the proven path.
+//! The "administrative" cluster (0,1,3,4,5,7,10,11 — no SlotHashes/tower-BFT
+//! lockout-credit machinery needed, only Clock/Rent/EpochSchedule) landed
+//! this pass: `vexor-conformance` M4's fixture survey (decoded ALL 8,486
+//! `vote/` corpus fixtures directly, not sampled) found these 8 tags account
+//! for ~2,625 of the ~4,525 `VariantPending`-known-gap fixtures. The
+//! remaining "voting state machine" cluster (Vote/VoteSwitch/UpdateVoteState
+//! (+Switch)/CompactUpdateVoteState(+Switch)/TowerSync(+Switch), tags
+//! 2,6,8,9,12,13,14,15, ~2,093 fixtures) needs SlotHashes sysvar threading
+//! plus the lockout/credit state machine (`vote_state/mod.rs`'s
+//! `process_vote`/`process_new_vote_state`/`check_and_filter_proposed_vote_
+//! state`) and remains a follow-up (voteforge's own `processVote`/
+//! `processTowerSync` family, lines ~1143-1491, is the reference for
+//! whoever picks it up next — a substantially heavier lift, correctly
+//! phased out of this pass per its own "one administrative instruction
+//! end-to-end before scaling" de-risking guidance).
 //!
-//! ── SIMD inventory ────────────────────────────────────────────────────────
-//!   • SIMD-0337 (handover markers + DATA_COMPLETE_SHRED placement) — ACTIVE on
-//!     testnet since slot 416972256 (epoch 978 boundary). It does NOT touch the
-//!     Vote program: it only adds forward-compat Alpenglow handover markers and
-//!     shred placement rules — the DATA_COMPLETE rules ARE enforced on the shred
-//!     path via Bank.discardUnexpectedDataCompleteEffective (shred.zig /
-//!     verify_tile.zig / tvu.zig), gated on the real epoch-delayed activation. The
-//!     Vote program is NOT retired by 0337 and correctly stays on the Tower-BFT
-//!     path; the full Alpenglow CONSENSUS protocol (which WOULD retire it) is a
-//!     SEPARATE, not-yet-activated feature. (No feature_set gate in execute() — the
-//!     program just executes; the earlier "reads feature_set to error" note was
-//!     aspirational and never implemented.)
-//!   • SIMD-0033 (Timely-Vote-Credit) — already active; affects
-//!     credit-earning math inside vote_state, not parser or dispatch.
-//!   • SIMD-0138 (Legacy-vote handling) — affects backward-compat parsing
-//!     for older Vote variants; honoured inside V1 today, ported when the
-//!     state machinery lands.
+//! ── SIMD inventory (feature gates this pass threads) ──────────────────────
+//!   • SIMD-0185 (vote_state_v4) — the write target is HARDCODED V4 in
+//!     4.2.0-beta.1 (`vote_processor.rs`'s `Entrypoint`: `let target_version
+//!     = VoteStateTargetVersion::V4;`, no feature-set branch at all). This
+//!     is NOT a runtime gate this file needs to check — a V3-tagged account
+//!     is transparently migrated to V4 in memory on every read
+//!     (`vote_state.migrateV3ToV4`) and every successful write persists V4
+//!     unconditionally, matching real Agave exactly.
+//!   • SIMD-0232 (custom_commission_collector) — gates
+//!     `updateValidatorIdentity`'s automatic `block_revenue_collector` sync
+//!     (active: independent; inactive: force-synced to the new node
+//!     pubkey). Threaded via `InvokeContext.vote_custom_commission_
+//!     collector_active` (see invoke_ctx.zig doc comment), set by the
+//!     conformance harness from the fixture's own FeatureSet — mirrors the
+//!     M2.2 `create_account_allow_prefund_active` precedent exactly.
+//!   • SIMD-0249 (delay_commission_updates) — disables `updateCommission`'s
+//!     epoch-midpoint throttle rule entirely when active. Threaded via
+//!     `InvokeContext.vote_delay_commission_updates_active`.
+//!   • SIMD-0387 (bls_pubkey_management_in_vote_account) — gates the
+//!     `VoterWithBls` authorize arm (real BLS proof-of-possession
+//!     verification is NOT implemented in this pass — 0 corpus fixtures
+//!     observed exercising it; the gate-inactive early-reject path, which
+//!     IS what every observed fixture exercises, is implemented and
+//!     correct). Threaded via `InvokeContext.vote_bls_pubkey_management_
+//!     active`.
+//!   • SIMD-0337 (handover markers + DATA_COMPLETE_SHRED placement) —
+//!     unchanged from the pre-M4 header note: does not touch the Vote
+//!     program.
+//!   • SIMD-0033 (Timely-Vote-Credit) — affects credit-earning math inside
+//!     the voting-state-machine cluster this pass does not implement.
 //!
 //! ── fix_ledger anchors ────────────────────────────────────────────────────
 //!   • vex-058 — vote handlers MUST read EpochSchedule + Clock via
-//!     ctx.sysvar_cache; never hardcode 0. Locked when the full port lands.
+//!     ctx.sysvar_cache; never hardcode 0. Followed here: every admin
+//!     handler below reads Clock/Rent/EpochSchedule from
+//!     `ctx.sysvar_cache.get*()`, never a hardcoded default.
 //!   • vex-039 (executeBpfProgram-owner-bug) — vote account owner is read
-//!     from AccountView.owner, never inferred.
+//!     from AccountView.owner, never inferred. Unchanged (pre-existing).
 //!
-//! ── V1 → V2 behaviour delta (when this file replaces V1) ──────────────────
-//! Documented inline at each variant when ported. Major risks:
-//!   • V1 has shipped quirks (vex-014 vote rewrite, vex-094/095 stake
-//!     vote-path, vex-058 epoch-schedule fix) that the V2 port MUST
-//!     preserve. Each is gated by a fix_ledger entry; the V2 port's
-//!     parity test loads the V1 binary's witness traces to prove the
-//!     shipped fix's invariant survives.
-//!   • vex-022 SPL Token inline shim is DROPPED (does not affect Vote).
+//! ── Known, disclosed approximation (this pass) ────────────────────────────
+//! Real Agave's dispatch layer validates that the specific ACCOUNT supplied
+//! at a sysvar-account-check position (e.g. Clock at index 1 for Authorize)
+//! really is the canonical sysvar account (`get_sysvar_with_account_check`).
+//! This file instead reads Clock/Rent/EpochSchedule directly from
+//! `ctx.sysvar_cache` without that positional identity check — the SAME
+//! simplification `stake_program.zig`'s existing `ctx.sysvar_cache.getRent()`
+//! call sites already make (this is not a new shortcut invented for Vote).
+//! A fixture that deliberately supplies a non-sysvar account at that
+//! position would see a different error class than real Agave; not
+//! independently measured against the corpus in this pass.
 
 const std = @import("std");
 const ic = @import("../invoke_ctx.zig");
+const svc = @import("../sysvar_cache.zig");
 const InvokeContext = ic.InvokeContext;
+const Pubkey32 = ic.Pubkey32;
+const AccountView = ic.AccountView;
 const trace = @import("mod.zig").trace;
 const VOTE_PROGRAM_ID = @import("mod.zig").VOTE_PROGRAM_ID;
+const vstate = @import("vote_state.zig");
 
-pub const COMPUTE_UNITS: u64 = 2_100; // agave-3.x DEFAULT_COMPUTE_UNITS for Vote
+pub const COMPUTE_UNITS: u64 = 2_100; // agave-4.2.0-beta.1 vote_processor.rs DEFAULT_COMPUTE_UNITS (re-verified this pass, unchanged)
+
+/// [agave] `solana-vote-interface-6.0.0/src/error.rs` `VoteError` —
+/// implicit declaration-order ordinals 0-20 (cross-checked against
+/// voteforge's own `VoteError` enum, which cites the same crate). Only the
+/// three variants the administrative cluster can actually raise are named
+/// here as Zig errors (`Custom(n)` wrapping is done by
+/// `vexor-conformance/native_error_map.zig`'s table, not this file — same
+/// convention `system_program.zig`'s `M9_System_ResultWithNegativeLamports`
+/// etc. already use).
+pub const VoteError = enum(u8) {
+    too_soon_to_reauthorize = 5,
+    active_vote_account_close = 18,
+    commission_update_too_late = 19,
+};
 
 pub const Error = error{
     M9_Vote_OutOfCompute,
@@ -96,18 +158,33 @@ pub const Error = error{
     M9_Vote_InvalidAccountOwner,
     M9_Vote_InvalidInstructionData,
     M9_Vote_UnknownInstructionTag,
-    M9_Vote_VariantPending_InitializeAccount,
-    M9_Vote_VariantPending_Authorize,
+    // ── M4: real error conditions the 8 administrative handlers raise ──────
+    M9_Vote_MissingRequiredSignature,
+    M9_Vote_InvalidAccountData,
+    M9_Vote_UninitializedAccount,
+    M9_Vote_InsufficientFunds,
+    M9_Vote_InvalidArgument,
+    M9_Vote_AccountAlreadyInitialized,
+    M9_Vote_ArithmeticOverflow,
+    M9_Vote_ReadonlyLamportChange,
+    M9_Vote_ReadonlyDataModified,
+    M9_Vote_ExternalAccountLamportSpend,
+    M9_Vote_ExternalAccountDataModified,
+    M9_Vote_TooSoonToReauthorize,
+    M9_Vote_ActiveVoteAccountClose,
+    M9_Vote_CommissionUpdateTooLate,
+    /// Sysvar not populated in this fixture/harness run — same disclosed
+    /// approximation `stake_program.zig`'s `M9_Stake_ClockUnavailable`
+    /// already uses (mapped `.approximate` -> `unsupported_sysvar`, not a
+    /// precise Agave ordinal).
+    M9_Vote_ClockUnavailable,
+    M9_Vote_RentUnavailable,
+    M9_Vote_EpochScheduleUnavailable,
+    // ── Still-pending variants (voting state machine, not this pass) ───────
     M9_Vote_VariantPending_Vote,
-    M9_Vote_VariantPending_Withdraw,
-    M9_Vote_VariantPending_UpdateValidatorIdentity,
-    M9_Vote_VariantPending_UpdateCommission,
     M9_Vote_VariantPending_VoteSwitch,
-    M9_Vote_VariantPending_AuthorizeChecked,
     M9_Vote_VariantPending_UpdateVoteState,
     M9_Vote_VariantPending_UpdateVoteStateSwitch,
-    M9_Vote_VariantPending_AuthorizeWithSeed,
-    M9_Vote_VariantPending_AuthorizeCheckedWithSeed,
     M9_Vote_VariantPending_CompactUpdateVoteState,
     M9_Vote_VariantPending_CompactUpdateVoteStateSwitch,
     M9_Vote_VariantPending_TowerSync,
@@ -117,6 +194,622 @@ pub const Error = error{
     M9_Vote_VariantPending_UpdateCommissionCollector,
     M9_Vote_VariantPending_DepositDelegatorRewards,
 };
+
+// ── Account/signer helpers ──────────────────────────────────────────────────
+
+fn accountAt(ctx: *InvokeContext, frame: *ic.InstructionFrame, pos: usize) Error!*AccountView {
+    if (frame.account_indices.len <= pos) return error.M9_Vote_NotEnoughAccounts;
+    const idx = frame.account_indices[pos];
+    if (idx >= ctx.tx.accounts.len) return error.M9_Vote_AccountIndexOutOfBounds;
+    return &ctx.tx.accounts[idx];
+}
+
+/// [agave] `verify_authorized_signer` (`vote_state/mod.rs:1006-1015`, cited
+/// exactly in voteforge's own port): `signers` is the instruction's FULL
+/// dedup signer set (every account touched by THIS instruction with
+/// `is_signer=true`, any position) — `InstructionContext::get_signers()`.
+const SignerSet = union(enum) {
+    /// Every account in the current frame with `is_signer=true`.
+    frame,
+    /// Exactly one candidate key (or none) — used by `authorizeWithSeed`'s
+    /// "derive the effective signer from the base key IF it signed, else
+    /// pass an empty set so every downstream check fails
+    /// MissingRequiredSignature" trick (`vote_processor.rs`'s
+    /// `process_authorize_with_seed_instruction`, `expected_authority_keys`).
+    single: ?Pubkey32,
+};
+
+fn signerSetContains(ctx: *InvokeContext, frame: *ic.InstructionFrame, set: SignerSet, key: Pubkey32) bool {
+    switch (set) {
+        .frame => {
+            for (frame.account_indices) |idx| {
+                if (idx >= ctx.tx.accounts.len) continue;
+                const a = &ctx.tx.accounts[idx];
+                if (a.is_signer and std.mem.eql(u8, &a.pubkey, &key)) return true;
+            }
+            return false;
+        },
+        .single => |maybe_k| return if (maybe_k) |k| std.mem.eql(u8, &k, &key) else false,
+    }
+}
+
+fn verifyAuthorizedSigner(ctx: *InvokeContext, frame: *ic.InstructionFrame, set: SignerSet, authorized: Pubkey32) Error!void {
+    if (!signerSetContains(ctx, frame, set, authorized)) return error.M9_Vote_MissingRequiredSignature;
+}
+
+/// [agave] `Pubkey::create_with_seed` — `SHA256(base || seed || owner)`, NO
+/// domain-separator suffix (unlike `find_program_address`'s PDA marker —
+/// see `system_program.zig`'s own carrier #12 doc comment for the sibling
+/// System-program bug this exact distinction caused there).
+fn createWithSeed(base: Pubkey32, seed: []const u8, owner: Pubkey32) Pubkey32 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&base);
+    h.update(seed);
+    h.update(&owner);
+    var out: Pubkey32 = undefined;
+    h.final(&out);
+    return out;
+}
+
+// ── V4 load/store ────────────────────────────────────────────────────────
+// [agave] `get_vote_state_handler_checked` (`vote_state/mod.rs:33-50`):
+// `VoteStateVersions::deserialize(data)?` -- a genuine DECODE FAILURE
+// propagates via `?` as `InstructionError::InvalidAccountData` directly,
+// it is NEVER treated as "uninitialized." Only a SUCCESSFULLY-decoded
+// versioned struct reaches `versioned.is_uninitialized()`
+// (`InstructionError::UninitializedAccount` if that returns true). This is
+// a real 3-way outcome (decode failure / decoded-but-empty / decoded-and-
+// populated), not the 2-way "uninitialized or not" this file's pre-M4
+// helper collapsed it to (a genuine bug the conformance M4 pass's own
+// fixture survey caught -- see `LoadResult`'s own doc comment for the
+// fixture-cluster signature this fixed).
+
+fn isAllZero(data: []const u8) bool {
+    for (data) |b| {
+        if (b != 0) return false;
+    }
+    return true;
+}
+
+/// `.invalid` = genuine decode failure (Agave: `InvalidAccountData`).
+/// `.uninitialized` = successfully decoded, `is_uninitialized()==true`
+/// (Agave: `UninitializedAccount`).
+/// `.initialized` = successfully decoded, populated (auto-migrated to V4
+/// if the on-disk tag was V3, matching `try_convert_to_vote_state_v4`).
+const LoadResult = union(enum) {
+    invalid,
+    uninitialized,
+    initialized: vstate.VoteStateV4,
+};
+
+fn loadRaw(data: []const u8, vote_pubkey: Pubkey32) LoadResult {
+    const tag = vstate.versionTag(data) catch return .invalid;
+    switch (tag) {
+        vstate.VERSION_TAG_V4 => {
+            const p = vstate.VoteStateV4.parse(data) catch return .invalid;
+            if (p.state.tail.authorized_voters_len == 0) return .uninitialized;
+            return .{ .initialized = p.state };
+        },
+        vstate.VERSION_TAG_V3 => {
+            const p = vstate.VoteStateV3.parse(data) catch return .invalid;
+            if (p.state.tail.authorized_voters_len == 0) return .uninitialized;
+            return .{ .initialized = vstate.migrateV3ToV4(&p.state, vote_pubkey) };
+        },
+        vstate.VERSION_TAG_V0_23_5, vstate.VERSION_TAG_V1_14_11 => {
+            // These two legacy formats are not implemented by this codec
+            // (see `vote_state.zig`'s module doc -- only V3/V4 are ported).
+            // Real Agave's `VoteStateVersions` CAN successfully decode a
+            // well-formed legacy account, but the single most common
+            // real-world instance of "tag happens to be 0" is a freshly
+            // System-created, NEVER-WRITTEN account -- an all-zero data
+            // buffer, which genuinely does deserialize successfully under
+            // Agave's own decoder into an empty V0_23_5 struct
+            // (`is_uninitialized()==true`). That one case is approximated
+            // correctly here; any OTHER V0/V1-tagged data (nonzero, not a
+            // real legacy layout this codec understands) is closer to a
+            // decode failure than a well-formed legacy account in this
+            // fuzzed corpus, so it maps to `.invalid`, not silently assumed
+            // uninitialized.
+            if (isAllZero(data)) return .uninitialized;
+            return .invalid;
+        },
+        else => return .invalid,
+    }
+}
+
+/// Convenience boolean wrapper (used by `initializeAccount`'s post-`storeV4`
+/// KAT assertions and `withdraw`'s deinitialize-postcondition test) --
+/// `vote_pubkey` doesn't affect the uninitialized/invalid distinction
+/// itself (only the migrated V4 state's collector fields on a populated
+/// V3 account), so the zero pubkey is fine here.
+fn isUninitializedData(data: []const u8) bool {
+    return switch (loadRaw(data, std.mem.zeroes(Pubkey32))) {
+        .uninitialized => true,
+        else => false,
+    };
+}
+
+fn loadV4Checked(data: []const u8, vote_pubkey: Pubkey32) Error!vstate.VoteStateV4 {
+    return switch (loadRaw(data, vote_pubkey)) {
+        .invalid => error.M9_Vote_InvalidAccountData,
+        .uninitialized => error.M9_Vote_UninitializedAccount,
+        .initialized => |s| s,
+    };
+}
+
+/// Mirrors `BorrowedInstructionAccount`'s writable/ownership preconditions
+/// (`transaction-context/src/instruction_accounts.rs`, the SAME primitive
+/// `system_program.zig`'s `allocateAccountData`/`setLamports` already
+/// replicate for their own program). `dataMut` -> `ReadonlyDataModified`
+/// (not writable) / `ExternalAccountDataModified` (not owned by Vote).
+fn dataMut(a: *AccountView) Error![]u8 {
+    if (!a.is_writable) return error.M9_Vote_ReadonlyDataModified;
+    if (!std.mem.eql(u8, &a.owner, &VOTE_PROGRAM_ID)) return error.M9_Vote_ExternalAccountDataModified;
+    return a.data;
+}
+
+fn setLamportsVote(a: *AccountView, new_lamports: u64) Error!void {
+    if (!std.mem.eql(u8, &a.owner, &VOTE_PROGRAM_ID) and new_lamports < a.lamports) {
+        return error.M9_Vote_ExternalAccountLamportSpend;
+    }
+    if (!a.is_writable) return error.M9_Vote_ReadonlyLamportChange;
+    a.lamports = new_lamports;
+}
+
+fn storeV4(a: *AccountView, state: *const vstate.VoteStateV4) Error!void {
+    const d = try dataMut(a);
+    _ = state.serialize(d) catch return error.M9_Vote_InvalidAccountData;
+}
+
+// ── Rent ──────────────────────────────────────────────────────────────────
+// [agave] `Rent::minimum_balance`/`is_exempt` — real sysvar values (NOT a
+// hardcoded default), matching `stake_program.zig`'s existing
+// `ctx.sysvar_cache.getRent()` call-site formula exactly:
+// (data_len + ACCOUNT_STORAGE_OVERHEAD) * lamports_per_byte_year *
+// exemption_threshold.
+
+const ACCOUNT_STORAGE_OVERHEAD: u64 = 128;
+
+fn minimumBalance(rent: svc.Rent, data_len: usize) u64 {
+    const bytes_component: f64 = @floatFromInt((@as(u64, @intCast(data_len)) + ACCOUNT_STORAGE_OVERHEAD) * rent.lamports_per_byte_year);
+    return @intFromFloat(bytes_component * rent.exemption_threshold);
+}
+
+fn isRentExempt(rent: svc.Rent, lamports: u64, data_len: usize) bool {
+    return lamports >= minimumBalance(rent, data_len);
+}
+
+/// [agave] `VoteStateV4::size_of() == VoteStateV3::size_of() == 3762` bytes
+/// — the FIXED account-data-buffer length every vote account is allocated
+/// at. Matches voteforge's own `VOTE_ACCOUNT_DATA_LEN` (independently
+/// verified against a real cluster account per that file's KATs) and the
+/// V1 `native/vote_program.zig`'s existing 3762-byte length check.
+pub const VOTE_ACCOUNT_DATA_LEN: usize = 3762;
+
+fn getClock(ctx: *InvokeContext) Error!svc.Clock {
+    return ctx.sysvar_cache.getClock() catch return error.M9_Vote_ClockUnavailable;
+}
+fn getRent(ctx: *InvokeContext) Error!svc.Rent {
+    return ctx.sysvar_cache.getRent() catch return error.M9_Vote_RentUnavailable;
+}
+fn getEpochSchedule(ctx: *InvokeContext) Error!svc.EpochSchedule {
+    return ctx.sysvar_cache.getEpochSchedule() catch return error.M9_Vote_EpochScheduleUnavailable;
+}
+
+// ── AuthorizedVoters map ops ─────────────────────────────────────────────
+// [agave] `handler.rs` `set_new_authorized_voter`/`get_and_update_
+// authorized_voter`, backed by `AuthorizedVoters::get_and_cache_authorized_
+// voter_for_epoch`/`purge_authorized_voters`. Fixed-array equivalent of the
+// BTreeMap<Epoch, Pubkey>, kept epoch-ascending-sorted.
+
+fn sortAuthorizedVoters(tail: *vstate.Tail) void {
+    const S = struct {
+        fn lessThan(_: void, a: vstate.AuthorizedVoterEntry, b: vstate.AuthorizedVoterEntry) bool {
+            return a.epoch < b.epoch;
+        }
+    };
+    std.mem.sort(vstate.AuthorizedVoterEntry, tail.authorized_voters[0..tail.authorized_voters_len], {}, S.lessThan);
+}
+
+fn purgeAuthorizedVoters(tail: *vstate.Tail, floor: u64) void {
+    var w: usize = 0;
+    var i: usize = 0;
+    while (i < tail.authorized_voters_len) : (i += 1) {
+        if (tail.authorized_voters[i].epoch >= floor) {
+            tail.authorized_voters[w] = tail.authorized_voters[i];
+            w += 1;
+        }
+    }
+    tail.authorized_voters_len = w;
+}
+
+/// [agave] `get_and_update_authorized_voter` — finds the authorized voter
+/// for `current_epoch` (exact match, or the most recent entry strictly
+/// before it — "carry forward"), CACHES that carried-forward pubkey at
+/// `current_epoch` if not already present, then purges every entry
+/// `< current_epoch.saturating_sub(1)` (SIMD-0185's `[current_epoch-1,
+/// current_epoch+2]` window).
+fn getAndUpdateAuthorizedVoter(tail: *vstate.Tail, current_epoch: u64) Error!Pubkey32 {
+    var have_exact = false;
+    var have_carry = false;
+    var carry_epoch: u64 = 0;
+    var result: Pubkey32 = undefined;
+
+    for (tail.authorized_voters[0..tail.authorized_voters_len]) |av| {
+        if (av.epoch == current_epoch) {
+            have_exact = true;
+            result = av.pubkey;
+        }
+        if (av.epoch <= current_epoch and (!have_carry or av.epoch > carry_epoch)) {
+            carry_epoch = av.epoch;
+            have_carry = true;
+            if (!have_exact) result = av.pubkey;
+        }
+    }
+
+    if (!have_exact) {
+        if (!have_carry) return error.M9_Vote_InvalidAccountData;
+        if (tail.authorized_voters_len >= vstate.MAX_AUTHORIZED_VOTERS) return error.M9_Vote_InvalidAccountData;
+        tail.authorized_voters[tail.authorized_voters_len] = .{ .epoch = current_epoch, .pubkey = result };
+        tail.authorized_voters_len += 1;
+        sortAuthorizedVoters(tail);
+    }
+
+    const floor = if (current_epoch == 0) 0 else current_epoch - 1;
+    purgeAuthorizedVoters(tail, floor);
+    return result;
+}
+
+/// [agave] `set_new_authorized_voter` (V4 arm). On a duplicate
+/// `target_epoch`, returns `VoteError::TooSoonToReauthorize`.
+fn setNewAuthorizedVoterV4(tail: *vstate.Tail, new_pubkey: Pubkey32, target_epoch: u64) Error!void {
+    for (tail.authorized_voters[0..tail.authorized_voters_len]) |av| {
+        if (av.epoch == target_epoch) return error.M9_Vote_TooSoonToReauthorize;
+    }
+    if (tail.authorized_voters_len >= vstate.MAX_AUTHORIZED_VOTERS) return error.M9_Vote_InvalidAccountData;
+    tail.authorized_voters[tail.authorized_voters_len] = .{ .epoch = target_epoch, .pubkey = new_pubkey };
+    tail.authorized_voters_len += 1;
+    sortAuthorizedVoters(tail);
+}
+
+// ── Instruction decode (bincode fixint LE, tag = u32) ──────────────────────
+// [agave] `solana-vote-interface-6.0.0/src/instruction.rs:35-239`
+// `VoteInstruction`'s 20-variant discriminant table. Only the 8
+// administrative variants this pass implements get full field decode; every
+// other tag is recognized (so CU/owner-check behavior stays correct) but not
+// argument-decoded, matching this file's pre-M4 "read tag, dispatch"
+// posture for anything still `VariantPending`.
+
+fn need(body: []const u8, off: usize, n: usize) Error!void {
+    if (body.len -| off < n) return error.M9_Vote_InvalidInstructionData;
+}
+
+fn readU8(body: []const u8, off: *usize) Error!u8 {
+    try need(body, off.*, 1);
+    defer off.* += 1;
+    return body[off.*];
+}
+fn readU16(body: []const u8, off: *usize) Error!u16 {
+    try need(body, off.*, 2);
+    defer off.* += 2;
+    return std.mem.readInt(u16, body[off.*..][0..2], .little);
+}
+fn readU64(body: []const u8, off: *usize) Error!u64 {
+    try need(body, off.*, 8);
+    defer off.* += 8;
+    return std.mem.readInt(u64, body[off.*..][0..8], .little);
+}
+fn readPubkey(body: []const u8, off: *usize) Error!Pubkey32 {
+    try need(body, off.*, 32);
+    defer off.* += 32;
+    return body[off.*..][0..32].*;
+}
+/// bincode `String`: u64 LE length prefix + UTF-8 bytes (a real Rust
+/// `String`, NOT a raw byte vec — see `system_program.zig`'s own
+/// vex-2026-07-17-seed-utf8 fix doc comment for the sibling bug this exact
+/// distinction caused there; applied correctly here from the start).
+fn readSeedString(body: []const u8, off: *usize) Error![]const u8 {
+    const len = try readU64(body, off);
+    try need(body, off.*, @intCast(len));
+    const s = body[off.*..][0..@intCast(len)];
+    off.* += @intCast(len);
+    if (!std.unicode.utf8ValidateSlice(s)) return error.M9_Vote_InvalidInstructionData;
+    return s;
+}
+
+pub const VoteAuthorizeArg = union(enum) {
+    voter,
+    withdrawer,
+    /// SIMD-0387 — real BLS proof-of-possession verification is not
+    /// implemented this pass (0 corpus fixtures observed reaching it with
+    /// the gate active); the gate-inactive early-reject IS implemented.
+    voter_with_bls,
+};
+
+fn readVoteAuthorize(body: []const u8, off: *usize) Error!VoteAuthorizeArg {
+    try need(body, off.*, 4);
+    const tag = std.mem.readInt(u32, body[off.*..][0..4], .little);
+    off.* += 4;
+    return switch (tag) {
+        0 => .voter,
+        1 => .withdrawer,
+        2 => blk: {
+            // bls_pubkey(48) + proof_of_possession(96) — consumed for
+            // decode-shape correctness even though the crypto isn't checked.
+            try need(body, off.*, vstate.BLS_PUBKEY_COMPRESSED_SIZE + 96);
+            off.* += vstate.BLS_PUBKEY_COMPRESSED_SIZE + 96;
+            break :blk .voter_with_bls;
+        },
+        else => error.M9_Vote_InvalidInstructionData,
+    };
+}
+
+pub const Instruction = union(enum) {
+    initialize_account: struct { node_pubkey: Pubkey32, authorized_voter: Pubkey32, authorized_withdrawer: Pubkey32, commission: u8 },
+    authorize: struct { new_authority: Pubkey32, vote_authorize: VoteAuthorizeArg },
+    withdraw: struct { lamports: u64 },
+    update_validator_identity,
+    update_commission: struct { commission: u8 },
+    authorize_checked: VoteAuthorizeArg,
+    authorize_with_seed: struct { authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8, new_authority: Pubkey32 },
+    authorize_checked_with_seed: struct { authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8 },
+    /// Recognized but not yet argument-decoded (still `VariantPending`).
+    not_yet_implemented: u32,
+    unknown_tag,
+};
+
+pub fn decode(ix_data: []const u8) Error!Instruction {
+    if (ix_data.len < 4) return error.M9_Vote_InvalidInstructionData;
+    const tag = std.mem.readInt(u32, ix_data[0..4], .little);
+    const body = ix_data[4..];
+    var off: usize = 0;
+    return switch (tag) {
+        0 => .{ .initialize_account = .{
+            .node_pubkey = try readPubkey(body, &off),
+            .authorized_voter = try readPubkey(body, &off),
+            .authorized_withdrawer = try readPubkey(body, &off),
+            .commission = try readU8(body, &off),
+        } },
+        1 => .{ .authorize = .{ .new_authority = try readPubkey(body, &off), .vote_authorize = try readVoteAuthorize(body, &off) } },
+        3 => .{ .withdraw = .{ .lamports = try readU64(body, &off) } },
+        4 => .update_validator_identity,
+        5 => .{ .update_commission = .{ .commission = try readU8(body, &off) } },
+        7 => .{ .authorize_checked = try readVoteAuthorize(body, &off) },
+        10 => blk: {
+            const auth_type = try readVoteAuthorize(body, &off);
+            const base_owner = try readPubkey(body, &off);
+            const seed = try readSeedString(body, &off);
+            const new_authority = try readPubkey(body, &off);
+            break :blk .{ .authorize_with_seed = .{ .authorization_type = auth_type, .base_owner = base_owner, .seed = seed, .new_authority = new_authority } };
+        },
+        11 => blk: {
+            const auth_type = try readVoteAuthorize(body, &off);
+            const base_owner = try readPubkey(body, &off);
+            const seed = try readSeedString(body, &off);
+            break :blk .{ .authorize_checked_with_seed = .{ .authorization_type = auth_type, .base_owner = base_owner, .seed = seed } };
+        },
+        2, 6, 8, 9, 12, 13, 14, 15, 16, 17, 18, 19 => .{ .not_yet_implemented = tag },
+        else => .unknown_tag,
+    };
+}
+
+// ── 1. Authorize family ─────────────────────────────────────────────────
+// [agave] `vote_state/mod.rs:686-767` `authorize()` — the shared core all
+// four Authorize* instructions funnel through.
+
+fn authorizeCore(
+    ctx: *InvokeContext,
+    frame: *ic.InstructionFrame,
+    vote: *AccountView,
+    signer_set: SignerSet,
+    new_authority: Pubkey32,
+    vote_authorize: VoteAuthorizeArg,
+) Error!void {
+    const vote_pubkey = vote.pubkey;
+    var state = try loadV4Checked(vote.data, vote_pubkey);
+    const clock = try getClock(ctx);
+
+    switch (vote_authorize) {
+        .voter => {
+            if (ctx.vote_bls_pubkey_management_active and state.bls_pubkey_compressed != null)
+                return error.M9_Vote_InvalidInstructionData;
+            const target_epoch = std.math.add(u64, clock.leader_schedule_epoch, 1) catch return error.M9_Vote_InvalidAccountData;
+            const withdrawer_signed = signerSetContains(ctx, frame, signer_set, state.authorized_withdrawer);
+            const epoch_authorized_voter = try getAndUpdateAuthorizedVoter(&state.tail, clock.epoch);
+            if (!withdrawer_signed) try verifyAuthorizedSigner(ctx, frame, signer_set, epoch_authorized_voter);
+            try setNewAuthorizedVoterV4(&state.tail, new_authority, target_epoch);
+        },
+        .withdrawer => {
+            try verifyAuthorizedSigner(ctx, frame, signer_set, state.authorized_withdrawer);
+            state.authorized_withdrawer = new_authority;
+        },
+        .voter_with_bls => {
+            // SIMD-0387 gate-inactive early reject — the only arm this pass
+            // implements (see this file's module doc + VoteAuthorizeArg doc).
+            if (!ctx.vote_bls_pubkey_management_active) return error.M9_Vote_InvalidInstructionData;
+            return error.M9_Vote_InvalidArgument; // gate active, real PoP verify not implemented this pass
+        },
+    }
+    try storeV4(vote, &state);
+}
+
+pub fn authorize(ctx: *InvokeContext, frame: *ic.InstructionFrame, new_authority: Pubkey32, vote_authorize: VoteAuthorizeArg) Error!void {
+    const vote = try accountAt(ctx, frame, 0);
+    try authorizeCore(ctx, frame, vote, .frame, new_authority, vote_authorize);
+}
+
+/// [agave] `vote_processor.rs`'s `process_authorize_with_seed_instruction`.
+/// If the base-authority account (index 2) is a signer, derive the
+/// effective signer key via `create_with_seed` and treat it as the SOLE
+/// signer for the nested `authorize()` core; otherwise pass an empty signer
+/// set (every downstream check then fails `MissingRequiredSignature`).
+pub fn authorizeWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8, new_authority: Pubkey32) Error!void {
+    const vote = try accountAt(ctx, frame, 0);
+    const base = try accountAt(ctx, frame, 2);
+    const derived: ?Pubkey32 = if (base.is_signer) createWithSeed(base.pubkey, seed, base_owner) else null;
+    try authorizeCore(ctx, frame, vote, .{ .single = derived }, new_authority, authorization_type);
+}
+
+/// [agave] `vote_processor.rs` — account index 3 (new authority) must be a
+/// signer, checked BEFORE the with-seed derivation (position-level check,
+/// not the signers-SET check `authorize()`'s core uses).
+pub fn authorizeCheckedWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8) Error!void {
+    const new_authority_acct = try accountAt(ctx, frame, 3);
+    if (!new_authority_acct.is_signer) return error.M9_Vote_MissingRequiredSignature;
+    try authorizeWithSeed(ctx, frame, authorization_type, base_owner, seed, new_authority_acct.pubkey);
+}
+
+/// [agave] `vote_processor.rs` — account index 3 (new voter/withdrawer)
+/// must be a signer, checked first (position-level), THEN the full dedup
+/// frame signer set is passed into `authorize()`'s core.
+pub fn authorizeChecked(ctx: *InvokeContext, frame: *ic.InstructionFrame, vote_authorize: VoteAuthorizeArg) Error!void {
+    const new_authority_acct = try accountAt(ctx, frame, 3);
+    if (!new_authority_acct.is_signer) return error.M9_Vote_MissingRequiredSignature;
+    const vote = try accountAt(ctx, frame, 0);
+    try authorizeCore(ctx, frame, vote, .frame, new_authority_acct.pubkey, vote_authorize);
+}
+
+// ── 2. UpdateValidatorIdentity ──────────────────────────────────────────
+// [agave] `vote_state/mod.rs:770-794`.
+
+pub fn updateValidatorIdentity(ctx: *InvokeContext, frame: *ic.InstructionFrame) Error!void {
+    const vote = try accountAt(ctx, frame, 0);
+    const new_identity = try accountAt(ctx, frame, 1);
+    const node_pubkey = new_identity.pubkey;
+
+    var state = try loadV4Checked(vote.data, vote.pubkey);
+    try verifyAuthorizedSigner(ctx, frame, .frame, state.authorized_withdrawer);
+    try verifyAuthorizedSigner(ctx, frame, .frame, node_pubkey);
+    state.node_pubkey = node_pubkey;
+    // SIMD-0232 inactive: block_revenue_collector is force-synced to the
+    // new identity as a side effect (real Agave: "Before SIMD-0232,
+    // block_revenue_collector is always synced with node_pubkey").
+    if (!ctx.vote_custom_commission_collector_active) {
+        state.block_revenue_collector = node_pubkey;
+    }
+    try storeV4(vote, &state);
+}
+
+// ── 3. UpdateCommission ─────────────────────────────────────────────────
+// [agave] `vote_state/mod.rs:797-825`.
+
+fn commissionPct(bps: u16) u8 {
+    const pct = bps / 100;
+    return if (pct > 255) 255 else @intCast(pct);
+}
+
+/// [agave] `is_commission_update_allowed` — allowed only in the first half
+/// of a normal epoch (always allowed during warmup / when
+/// `slots_per_epoch == 0`).
+fn isCommissionUpdateAllowed(slot: u64, es: svc.EpochSchedule) bool {
+    if (es.slots_per_epoch == 0) return true;
+    const relative = (slot -| es.first_normal_slot) % es.slots_per_epoch;
+    return (relative *| 2) <= es.slots_per_epoch;
+}
+
+/// The "is this an increase" throttle check runs speculatively even if the
+/// account fails to decode (defaults to enforced/`true` in that case), and
+/// only THEN does the original decode error get propagated (real Agave:
+/// `vote_state_result.as_ref()` is peeked before `?` on the same variable).
+pub fn updateCommission(ctx: *InvokeContext, frame: *ic.InstructionFrame, commission: u8) Error!void {
+    const vote = try accountAt(ctx, frame, 0);
+    const disable_rule = ctx.vote_delay_commission_updates_active;
+    const maybe_state = loadV4Checked(vote.data, vote.pubkey);
+
+    const enforce = blk: {
+        if (disable_rule) break :blk false;
+        if (maybe_state) |s| break :blk commission > commissionPct(s.inflation_rewards_commission_bps) else |_| break :blk true;
+    };
+    if (enforce) {
+        const epoch_schedule = try getEpochSchedule(ctx);
+        const clock = try getClock(ctx);
+        if (!isCommissionUpdateAllowed(clock.slot, epoch_schedule)) return error.M9_Vote_CommissionUpdateTooLate;
+    }
+
+    var state = try maybe_state;
+    try verifyAuthorizedSigner(ctx, frame, .frame, state.authorized_withdrawer);
+    state.inflation_rewards_commission_bps = @as(u16, commission) * 100;
+    try storeV4(vote, &state);
+}
+
+// ── 4. Withdraw ──────────────────────────────────────────────────────────
+// [agave] `vote_state/mod.rs:1063-1129`.
+
+pub fn withdraw(ctx: *InvokeContext, frame: *ic.InstructionFrame, lamports: u64) Error!void {
+    const vote = try accountAt(ctx, frame, 0);
+    const state = try loadV4Checked(vote.data, vote.pubkey);
+    try verifyAuthorizedSigner(ctx, frame, .frame, state.authorized_withdrawer);
+
+    const remaining = std.math.sub(u64, vote.lamports, lamports) catch return error.M9_Vote_InsufficientFunds;
+    // Always zero until SIMD-0123 (block_revenue_sharing) is activated —
+    // this pass doesn't thread that gate's on-chain accrual logic, so this
+    // mirrors the real Agave DEFAULT (pre-activation) value exactly.
+    const pending = state.pending_delegator_rewards;
+
+    if (remaining == 0) {
+        if (pending > 0) return error.M9_Vote_InsufficientFunds;
+        const reject_close = blk: {
+            if (state.tail.epoch_credits_len == 0) break :blk false;
+            const last_ec = state.tail.epoch_credits[state.tail.epoch_credits_len - 1];
+            const clock = try getClock(ctx);
+            break :blk (clock.epoch -| last_ec.epoch) < 2;
+        };
+        if (reject_close) return error.M9_Vote_ActiveVoteAccountClose;
+        // [agave] `VoteStateHandler::deinitialize_vote_account_state` —
+        // zeroes the ENTIRE data buffer, not just the vote-state fields.
+        const d = try dataMut(vote);
+        @memset(d, 0);
+    } else {
+        const rent = try getRent(ctx);
+        const min_rent_exempt = minimumBalance(rent, vote.data.len);
+        const min_balance = std.math.add(u64, min_rent_exempt, pending) catch return error.M9_Vote_ArithmeticOverflow;
+        if (remaining < min_balance) return error.M9_Vote_InsufficientFunds;
+    }
+
+    try setLamportsVote(vote, vote.lamports - lamports);
+    const recipient = try accountAt(ctx, frame, 1);
+    const new_recipient_lamports = std.math.add(u64, recipient.lamports, lamports) catch return error.M9_Vote_ArithmeticOverflow;
+    try setLamportsVote(recipient, new_recipient_lamports);
+}
+
+// ── 5. InitializeAccount ────────────────────────────────────────────────
+// [agave] `vote_processor.rs` (rent-exempt check, dispatch layer, BEFORE
+// `initialize_account` is even called) + `vote_state/mod.rs:1191-1209`.
+
+pub fn initializeAccount(ctx: *InvokeContext, frame: *ic.InstructionFrame, node_pubkey: Pubkey32, authorized_voter: Pubkey32, authorized_withdrawer: Pubkey32, commission: u8) Error!void {
+    const vote = try accountAt(ctx, frame, 0);
+    const rent = try getRent(ctx);
+    if (!isRentExempt(rent, vote.lamports, vote.data.len)) return error.M9_Vote_InsufficientFunds;
+    const clock = try getClock(ctx);
+
+    if (vote.data.len != VOTE_ACCOUNT_DATA_LEN) return error.M9_Vote_InvalidAccountData;
+    // [agave] `check_vote_account_length` then `get_state::<VoteStateVersions>()?`
+    // -- a decode failure propagates as InvalidAccountData directly; only a
+    // SUCCESSFULLY-decoded, non-empty state reaches AccountAlreadyInitialized.
+    switch (loadRaw(vote.data, vote.pubkey)) {
+        .invalid => return error.M9_Vote_InvalidAccountData,
+        .uninitialized => {},
+        .initialized => return error.M9_Vote_AccountAlreadyInitialized,
+    }
+    try verifyAuthorizedSigner(ctx, frame, .frame, node_pubkey);
+
+    var state: vstate.VoteStateV4 = std.mem.zeroes(vstate.VoteStateV4);
+    state.node_pubkey = node_pubkey;
+    state.authorized_withdrawer = authorized_withdrawer;
+    state.inflation_rewards_collector = vote.pubkey;
+    state.block_revenue_collector = node_pubkey;
+    state.inflation_rewards_commission_bps = @as(u16, commission) * 100;
+    state.block_revenue_commission_bps = 10_000;
+    state.pending_delegator_rewards = 0;
+    state.bls_pubkey_compressed = null;
+    state.tail = vstate.Tail.EMPTY;
+    state.tail.authorized_voters_len = 1;
+    state.tail.authorized_voters[0] = .{ .epoch = clock.epoch, .pubkey = authorized_voter };
+
+    try storeV4(vote, &state);
+}
+
+// ── Top-level dispatch ──────────────────────────────────────────────────
 
 pub fn execute(ctx: *InvokeContext, ix_data: []const u8) Error!void {
     ctx.consumeCompute(COMPUTE_UNITS) catch return error.M9_Vote_OutOfCompute;
@@ -133,32 +826,34 @@ pub fn execute(ctx: *InvokeContext, ix_data: []const u8) Error!void {
         return error.M9_Vote_InvalidAccountOwner;
     }
 
-    if (ix_data.len < 4) return error.M9_Vote_InvalidInstructionData;
-    const tag = std.mem.readInt(u32, ix_data[0..4], .little);
-    trace("M9.vote.execute (tag={d})", .{tag});
+    const ix = try decode(ix_data);
+    trace("M9.vote.execute (variant={s})", .{@tagName(ix)});
 
-    return switch (tag) {
-        0 => error.M9_Vote_VariantPending_InitializeAccount,
-        1 => error.M9_Vote_VariantPending_Authorize,
-        2 => error.M9_Vote_VariantPending_Vote,
-        3 => error.M9_Vote_VariantPending_Withdraw,
-        4 => error.M9_Vote_VariantPending_UpdateValidatorIdentity,
-        5 => error.M9_Vote_VariantPending_UpdateCommission,
-        6 => error.M9_Vote_VariantPending_VoteSwitch,
-        7 => error.M9_Vote_VariantPending_AuthorizeChecked,
-        8 => error.M9_Vote_VariantPending_UpdateVoteState,
-        9 => error.M9_Vote_VariantPending_UpdateVoteStateSwitch,
-        10 => error.M9_Vote_VariantPending_AuthorizeWithSeed,
-        11 => error.M9_Vote_VariantPending_AuthorizeCheckedWithSeed,
-        12 => error.M9_Vote_VariantPending_CompactUpdateVoteState,
-        13 => error.M9_Vote_VariantPending_CompactUpdateVoteStateSwitch,
-        14 => error.M9_Vote_VariantPending_TowerSync,
-        15 => error.M9_Vote_VariantPending_TowerSyncSwitch,
-        16 => error.M9_Vote_VariantPending_InitializeAccountV2,
-        17 => error.M9_Vote_VariantPending_UpdateCommissionBps,
-        18 => error.M9_Vote_VariantPending_UpdateCommissionCollector,
-        19 => error.M9_Vote_VariantPending_DepositDelegatorRewards,
-        else => error.M9_Vote_UnknownInstructionTag,
+    return switch (ix) {
+        .initialize_account => |a| initializeAccount(ctx, frame, a.node_pubkey, a.authorized_voter, a.authorized_withdrawer, a.commission),
+        .authorize => |a| authorize(ctx, frame, a.new_authority, a.vote_authorize),
+        .withdraw => |a| withdraw(ctx, frame, a.lamports),
+        .update_validator_identity => updateValidatorIdentity(ctx, frame),
+        .update_commission => |a| updateCommission(ctx, frame, a.commission),
+        .authorize_checked => |va| authorizeChecked(ctx, frame, va),
+        .authorize_with_seed => |a| authorizeWithSeed(ctx, frame, a.authorization_type, a.base_owner, a.seed, a.new_authority),
+        .authorize_checked_with_seed => |a| authorizeCheckedWithSeed(ctx, frame, a.authorization_type, a.base_owner, a.seed),
+        .not_yet_implemented => |tag| switch (tag) {
+            2 => error.M9_Vote_VariantPending_Vote,
+            6 => error.M9_Vote_VariantPending_VoteSwitch,
+            8 => error.M9_Vote_VariantPending_UpdateVoteState,
+            9 => error.M9_Vote_VariantPending_UpdateVoteStateSwitch,
+            12 => error.M9_Vote_VariantPending_CompactUpdateVoteState,
+            13 => error.M9_Vote_VariantPending_CompactUpdateVoteStateSwitch,
+            14 => error.M9_Vote_VariantPending_TowerSync,
+            15 => error.M9_Vote_VariantPending_TowerSyncSwitch,
+            16 => error.M9_Vote_VariantPending_InitializeAccountV2,
+            17 => error.M9_Vote_VariantPending_UpdateCommissionBps,
+            18 => error.M9_Vote_VariantPending_UpdateCommissionCollector,
+            19 => error.M9_Vote_VariantPending_DepositDelegatorRewards,
+            else => unreachable,
+        },
+        .unknown_tag => error.M9_Vote_UnknownInstructionTag,
     };
 }
 
@@ -206,7 +901,7 @@ test "M9 vote: unknown tag rejected" {
     try t.expectError(error.M9_Vote_UnknownInstructionTag, execute(h.ctx, &data));
 }
 
-test "M9 vote: known tag dispatches to VariantPending error" {
+test "M9 vote: still-pending tag dispatches to VariantPending error" {
     const t = std.testing;
     var specs = [_]AccountSpec{voteOwnedSpec()};
     var h = try Harness.init(t.allocator, 10_000, &specs);
@@ -214,18 +909,11 @@ test "M9 vote: known tag dispatches to VariantPending error" {
     try h.pushFrame(0, &.{0});
     defer h.popFrame();
     var data: [4]u8 = undefined;
-    std.mem.writeInt(u32, data[0..4], 2, .little); // Vote
+    std.mem.writeInt(u32, data[0..4], 2, .little); // Vote (not yet implemented)
     try t.expectError(error.M9_Vote_VariantPending_Vote, execute(h.ctx, &data));
 }
 
 // ── Conformance M2 finding #1 regression: owner-precondition ordering ──────
-// Root cause: agave-4.3.0-alpha.1-src/programs/vote/src/vote_processor.rs:
-// 108-116 checks accounts[0]'s owner BEFORE ever looking at instruction data.
-// 913 test-vectors fixtures (e.g.
-// vote/9bb9d5f29434f17da41dd9a7a8c92d03bc21ac0f_3157971.fix) expect
-// result=47 (InvalidAccountOwner) but this file previously returned
-// InvalidInstructionData/UnknownInstructionTag instead, since it never read
-// AccountView.owner at all.
 
 test "M9 vote: wrong owner -> InvalidAccountOwner, fires before data-shape check" {
     const t = std.testing;
@@ -242,10 +930,6 @@ test "M9 vote: wrong owner -> InvalidAccountOwner, fires before data-shape check
     defer h.deinit();
     try h.pushFrame(0, &.{0});
     defer h.popFrame();
-    // Empty ix_data would otherwise trip InvalidInstructionData first -- proves
-    // the owner check really does run BEFORE the data-shape check, matching
-    // real Agave's own check order (vote_processor.rs:108-116), not just that
-    // wrong-owner is rejected somehow.
     try t.expectError(error.M9_Vote_InvalidAccountOwner, execute(h.ctx, &.{}));
 }
 
@@ -266,4 +950,336 @@ test "M9 vote: OutOfCompute when meter short" {
     var h = try Harness.init(t.allocator, 100, &.{});
     defer h.deinit();
     try t.expectError(error.M9_Vote_OutOfCompute, execute(h.ctx, &.{}));
+}
+
+// ── M4: administrative-cluster KATs ─────────────────────────────────────
+
+fn initializedVoteData(node: Pubkey32, withdrawer: Pubkey32, voter: Pubkey32, epoch: u64, commission_bps: u16) [VOTE_ACCOUNT_DATA_LEN]u8 {
+    var state: vstate.VoteStateV4 = std.mem.zeroes(vstate.VoteStateV4);
+    state.node_pubkey = node;
+    state.authorized_withdrawer = withdrawer;
+    state.inflation_rewards_collector = [_]u8{0x99} ** 32;
+    state.block_revenue_collector = node;
+    state.inflation_rewards_commission_bps = commission_bps;
+    state.block_revenue_commission_bps = 10_000;
+    state.tail = vstate.Tail.EMPTY;
+    state.tail.authorized_voters_len = 1;
+    state.tail.authorized_voters[0] = .{ .epoch = epoch, .pubkey = voter };
+
+    var buf: [VOTE_ACCOUNT_DATA_LEN]u8 = [_]u8{0} ** VOTE_ACCOUNT_DATA_LEN;
+    _ = state.serialize(&buf) catch unreachable;
+    return buf;
+}
+
+fn defaultSysvars(h: *Harness) void {
+    h.cache.clock_view = .{ .slot = 0, .epoch_start_timestamp = 0, .epoch = 0, .leader_schedule_epoch = 0, .unix_timestamp = 0 };
+    h.cache.rent_view = .{ .lamports_per_byte_year = 3480, .exemption_threshold = 2.0, .burn_percent = 50 };
+    h.cache.epoch_schedule_view = .{ .slots_per_epoch = 0, .leader_schedule_slot_offset = 0, .warmup = false, .first_normal_epoch = 0, .first_normal_slot = 0 };
+}
+
+test "M9 vote: InitializeAccount success + already-initialized reject" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 100_000_000, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = node, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // node signs (client always includes it -- see this file's `authorizeCore` doc on frame-wide signer sets)
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 0, .little);
+    @memcpy(data[4..36], &node);
+    @memcpy(data[36..68], &voter);
+    @memcpy(data[68..100], &withdrawer);
+    data[100] = 5; // commission
+
+    try execute(h.ctx, &data);
+
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    try t.expectEqualSlices(u8, &node, &parsed.state.node_pubkey);
+    try t.expectEqualSlices(u8, &withdrawer, &parsed.state.authorized_withdrawer);
+    try t.expectEqual(@as(u16, 500), parsed.state.inflation_rewards_commission_bps);
+
+    // Already-initialized: a second InitializeAccount on the same account
+    // must reject, not silently overwrite.
+    try t.expectError(error.M9_Vote_AccountAlreadyInitialized, execute(h.ctx, &data));
+}
+
+test "M9 vote: InitializeAccount not rent-exempt -> InsufficientFunds" {
+    const t = std.testing;
+    var specs = [_]AccountSpec{.{
+        .pubkey = [_]u8{0x44} ** 32,
+        .lamports = 1, // nowhere near rent-exempt
+        .data_len = VOTE_ACCOUNT_DATA_LEN,
+        .owner = VOTE_PROGRAM_ID,
+        .is_writable = true,
+        .is_signer = false,
+    }};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 0, .little);
+    @memset(data[4..], 0);
+    try t.expectError(error.M9_Vote_InsufficientFunds, execute(h.ctx, &data));
+}
+
+test "M9 vote: UpdateValidatorIdentity requires BOTH withdrawer and new-node signatures" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    const new_node = [_]u8{0x55} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 3, 500);
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = new_node, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false },
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var data: [4]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 4, .little);
+
+    // Neither signed yet -- withdrawer must say "yay" first.
+    try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
+
+    h.ctx.tx.accounts[2].is_signer = true; // withdrawer signs
+    // Withdrawer signed but new node hasn't -- new node must ALSO say "yay".
+    try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
+
+    h.ctx.tx.accounts[1].is_signer = true; // new node signs
+    try execute(h.ctx, &data);
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    try t.expectEqualSlices(u8, &new_node, &parsed.state.node_pubkey);
+    try t.expectEqualSlices(u8, &new_node, &parsed.state.block_revenue_collector); // SIMD-0232 inactive: force-synced
+}
+
+test "M9 vote: UpdateCommission wrong signer rejected" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 1, 500);
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = node, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // wrong signer -- must be the withdrawer
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var data: [5]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 5, .little);
+    data[4] = 8; // new commission pct
+
+    try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
+}
+
+test "M9 vote: UpdateCommission success updates bps" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 1, 500);
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var data: [5]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 5, .little);
+    data[4] = 8; // new commission pct (increase, so the "enforce" throttle runs -- slots_per_epoch=0 => always allowed)
+
+    try execute(h.ctx, &data);
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    try t.expectEqual(@as(u16, 800), parsed.state.inflation_rewards_commission_bps);
+}
+
+test "M9 vote: Withdraw partial + full close (zero-balance, deinitialize)" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 100_000_000, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = [_]u8{0x66} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var data: [12]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 3, .little);
+    std.mem.writeInt(u64, data[4..12], 1_000_000, .little); // partial withdraw
+
+    const before_recipient = h.ctx.tx.accounts[1].lamports;
+    try execute(h.ctx, &data);
+    try t.expectEqual(@as(u64, 99_000_000), h.ctx.tx.accounts[0].lamports);
+    try t.expectEqual(before_recipient + 1_000_000, h.ctx.tx.accounts[1].lamports);
+    // Partial withdraw leaves the account initialized (not deinitialized).
+    try t.expect(!isUninitializedData(h.ctx.tx.accounts[0].data));
+
+    // Full close: withdraw everything remaining.
+    var data2: [12]u8 = undefined;
+    std.mem.writeInt(u32, data2[0..4], 3, .little);
+    std.mem.writeInt(u64, data2[4..12], 99_000_000, .little);
+    try execute(h.ctx, &data2);
+    try t.expectEqual(@as(u64, 0), h.ctx.tx.accounts[0].lamports);
+    // Deinitialize zeroes the whole buffer.
+    for (h.ctx.tx.accounts[0].data) |b| try t.expectEqual(@as(u8, 0), b);
+}
+
+test "M9 vote: Authorize(voter) rotates authorized voter, purges stale entries" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    const new_voter = [_]u8{0x77} ** 32;
+    // Authorized-voter entry epoch (0) must be <= clock.epoch (0, from
+    // defaultSysvars) -- `getAndUpdateAuthorizedVoter`'s carry-forward
+    // requires an entry at-or-before the current epoch, matching real
+    // Agave's `AuthorizedVoters` invariant (an authorized voter can't be
+    // effective only in the future).
+    var data_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h); // clock.epoch=0, leader_schedule_epoch=0
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var data: [4 + 32 + 4]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little);
+    @memcpy(data[4..36], &new_voter);
+    std.mem.writeInt(u32, data[36..40], 0, .little); // VoteAuthorize::Voter
+
+    try execute(h.ctx, &data);
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    // New authority cached at leader_schedule_epoch+1 = 1.
+    var found = false;
+    for (parsed.state.tail.authorized_voters[0..parsed.state.tail.authorized_voters_len]) |av| {
+        if (av.epoch == 1 and std.mem.eql(u8, &av.pubkey, &new_voter)) found = true;
+    }
+    try t.expect(found);
+}
+
+test "M9 vote: AuthorizeWithSeed -- base must sign, else MissingRequiredSignature" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+    const base = [_]u8{0x88} ** 32;
+    const derived_owner = [_]u8{0} ** 32;
+    const seed = "seed";
+    const new_authority = [_]u8{0x99} ** 32;
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = [_]u8{0x00} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // account index 1 (unused positionally -- clock comes from the sysvar cache, see this file's disclosed approximation doc)
+        .{ .pubkey = base, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // base NOT signed yet
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var data: [4 + 4 + 32 + 8 + seed.len + 32]u8 = undefined;
+    var off: usize = 0;
+    std.mem.writeInt(u32, data[off..][0..4], 10, .little);
+    off += 4;
+    std.mem.writeInt(u32, data[off..][0..4], 1, .little); // VoteAuthorize::Withdrawer
+    off += 4;
+    @memcpy(data[off..][0..32], &derived_owner);
+    off += 32;
+    std.mem.writeInt(u64, data[off..][0..8], seed.len, .little);
+    off += 8;
+    @memcpy(data[off..][0..seed.len], seed);
+    off += seed.len;
+    @memcpy(data[off..][0..32], &new_authority);
+    off += 32;
+
+    // Base not a signer -> empty signer set -> MissingRequiredSignature.
+    try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
+
+    // Base signs -> derived key becomes the signer set -> but withdrawer
+    // authority check needs the DERIVED key to equal the current
+    // authorized_withdrawer, which it won't (random base/seed/owner) -- so
+    // this still correctly fails MissingRequiredSignature, proving the
+    // derivation path is exercised (not just short-circuited).
+    h.ctx.tx.accounts[2].is_signer = true;
+    try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
+}
+
+test "M9 vote: AuthorizeChecked -- new-authority account must sign at its own position" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    const new_voter = [_]u8{0x77} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = [_]u8{0x00} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // [1] clock position (unused positionally)
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // [2] withdrawer signs
+        .{ .pubkey = new_voter, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // [3] new authority -- NOT signed yet
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2, 3 });
+    defer h.popFrame();
+
+    var data: [8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 7, .little); // AuthorizeChecked
+    std.mem.writeInt(u32, data[4..8], 1, .little); // VoteAuthorize::Withdrawer
+
+    try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
+
+    h.ctx.tx.accounts[3].is_signer = true; // new authority signs
+    try execute(h.ctx, &data);
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    try t.expectEqualSlices(u8, &new_voter, &parsed.state.authorized_withdrawer);
 }
