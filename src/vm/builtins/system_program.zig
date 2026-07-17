@@ -97,6 +97,35 @@ pub const Error = error{
     // SAME ordinal. See executeAssign's doc comment for the fixture this
     // was found from.
     M9_System_ModifiedProgramId,
+    // Conformance M2.2: `BorrowedInstructionAccount::set_lamports`
+    // (transaction-context/src/instruction_accounts.rs:120-141), the shared
+    // primitive real Agave's `transfer_verified` calls on BOTH `from` and
+    // `to` for every lamport-moving System instruction (Transfer,
+    // CreateAccount, CreateAccountWithSeed, CreateAccountAllowPrefund,
+    // TransferWithSeed all funnel through it). Two preconditions, checked in
+    // this order, before the lamport delta commits:
+    //   1. `!is_owned_by_current_program() && new_lamports < old_lamports`
+    //      (i.e. DEBITING an account this program doesn't own) ->
+    //      ExternalAccountLamportSpend. Never fires on a credit (`to`),
+    //      only a debit (`from`).
+    //   2. `!is_writable()` -> ReadonlyLamportChange.
+    // See `transferVerified`'s doc comment for the fixture this was found
+    // from and why the previous `AccountNotWritable`/`InvalidAccountData`
+    // checks were the wrong ordinals for this specific call path.
+    M9_System_ExternalAccountLamportSpend,
+    M9_System_ReadonlyLamportChange,
+    // `BorrowedInstructionAccount::can_data_be_changed` (same file :338-348)
+    // -- the DATA-resize/write counterpart of `set_lamports`'s writable
+    // check above, a DIFFERENT ordinal. See `allocateAccountData`'s doc
+    // comment.
+    M9_System_ReadonlyDataModified,
+    // `checked_add_lamports`/`checked_sub_lamports`'s own `.ok_or(
+    // InstructionError::ArithmeticOverflow)` -- the credit-side u64 overflow
+    // case `transferVerified` guards explicitly (the debit side can't
+    // overflow: it's already bounded by the "insufficient funds" check that
+    // runs first). Previously miscategorized as ResultWithNegativeLamports
+    // (a different, explicit early check, not this one).
+    M9_System_ArithmeticOverflow,
 };
 
 pub const MAX_PERMITTED_DATA_LENGTH: u64 = 10 * 1024 * 1024;
@@ -171,6 +200,20 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             // the same way session.zig:678 did for the BPF path in M1).
             if (body.len < 40 +| seed_len +| 8 +| 8 +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[40 .. 40 + seed_len];
+            // vex-2026-07-17-seed-utf8: bincode deserializes `seed` as a real
+            // Rust `String` (SystemInstruction::CreateAccountWithSeed's field
+            // type, solana-system-interface), which requires valid UTF-8 --
+            // a non-UTF8 byte sequence fails deserialization with
+            // InstructionError::InvalidInstructionData BEFORE address
+            // derivation ever runs. zbpf's decode took the seed as a raw
+            // byte slice with no such validation, so an adversarial non-UTF8
+            // seed instead reached verifySeedAddress and (legitimately)
+            // failed there with AddressWithSeedMismatch -- the wrong error,
+            // reached the wrong way. Conformance M2.2 finding (byte-level
+            // verified, not guessed): 30 test-vectors fixtures, e.g.
+            // system/9c2b8822...3246859.fix (AssignWithSeed, seed bytes
+            // efbea1c2...ff -- 0xff is not a valid UTF-8 lead byte).
+            if (!std.unicode.utf8ValidateSlice(seed)) return error.M9_System_InvalidInstructionData;
             const rest = body[40 + seed_len ..];
             return .{ .create_account_with_seed = .{
                 .base = base,
@@ -205,6 +248,8 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             // vex-2026-07-16-seedlen-ovf (see CreateAccountWithSeed above).
             if (body.len < 40 +| seed_len +| 8 +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[40 .. 40 + seed_len];
+            // vex-2026-07-17-seed-utf8 (see CreateAccountWithSeed above).
+            if (!std.unicode.utf8ValidateSlice(seed)) return error.M9_System_InvalidInstructionData;
             const rest = body[40 + seed_len ..];
             return .{ .allocate_with_seed = .{
                 .base = base,
@@ -221,6 +266,8 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             // vex-2026-07-16-seedlen-ovf (see CreateAccountWithSeed above).
             if (body.len < 40 +| seed_len +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[40 .. 40 + seed_len];
+            // vex-2026-07-17-seed-utf8 (see CreateAccountWithSeed above).
+            if (!std.unicode.utf8ValidateSlice(seed)) return error.M9_System_InvalidInstructionData;
             const owner = body[40 + seed_len ..][0..32].*;
             return .{ .assign_with_seed = .{ .base = base, .seed = seed, .owner = owner } };
         },
@@ -232,6 +279,8 @@ pub fn decode(ix_data: []const u8) Error!Instruction {
             // vex-2026-07-16-seedlen-ovf (see CreateAccountWithSeed above).
             if (body.len < 16 +| seed_len +| 32) return error.M9_System_InvalidInstructionData;
             const seed = body[16 .. 16 + seed_len];
+            // vex-2026-07-17-seed-utf8 (see CreateAccountWithSeed above).
+            if (!std.unicode.utf8ValidateSlice(seed)) return error.M9_System_InvalidInstructionData;
             const from_owner = body[16 + seed_len ..][0..32].*;
             return .{ .transfer_with_seed = .{
                 .lamports = lamports,
@@ -319,6 +368,47 @@ pub fn execute(ctx: *InvokeContext, ix_data: []const u8) Error!void {
 //   - from is writable + signer.
 //   - from.owner == SystemProgram (checked implicitly: only SystemProgram
 //     can debit from a System-owned account).
+/// Mirrors `BorrowedInstructionAccount::set_lamports` (Agave transaction-
+/// context/src/instruction_accounts.rs:120-141) -- the shared primitive
+/// EVERY lamport mutation in this file funnels through in real Agave
+/// (`transfer_verified`, called by `transfer`/`transfer_with_seed`/
+/// `create_account`/`create_account_allow_prefund`). Two preconditions,
+/// checked in this exact order, before the new balance commits:
+///   1. debiting (`new_lamports < a.lamports`) an account NOT owned by the
+///      currently-executing program (System) -> ExternalAccountLamportSpend.
+///      Structurally can't fire on a credit (new_lamports > old).
+///   2. not writable -> ReadonlyLamportChange.
+/// Conformance M2.2: found via `system/instr-1111...2407.fix`-adjacent
+/// fixtures where a Transfer's `to` account was the fixture's own
+/// `program_id` (demoted to non-writable by the harness's "demote program
+/// write locks" fix -- see native_instr.zig) -- real Agave debits `from`
+/// FIRST, then fails crediting `to`, so the correct partial-mutation state
+/// on that failure is "from debited, to unchanged," which requires this
+/// exact per-side check-then-mutate shape (not an upfront check on both
+/// sides before either mutates, which is what every caller had before).
+fn setLamports(a: *AccountView, new_lamports: u64) Error!void {
+    if (!std.mem.eql(u8, &a.owner, &SYSTEM_PROGRAM_ID) and new_lamports < a.lamports) {
+        return error.M9_System_ExternalAccountLamportSpend;
+    }
+    if (!a.is_writable) return error.M9_System_ReadonlyLamportChange;
+    a.lamports = new_lamports;
+}
+
+/// Mirrors Agave `transfer_verified` (system_processor.rs:214-240) exactly:
+/// `from` must carry no data (InvalidArgument, NOT InvalidAccountData --
+/// the previous mapping here was an unverified guess), must have sufficient
+/// funds (Custom(1) ResultWithNegativeLamports), then `from` is debited and
+/// `to` is credited via `setLamports` (see its own doc comment) -- NOT
+/// upfront writable/owner checks before any mutation, since real Agave
+/// mutates `from` before ever touching `to`.
+fn transferVerified(from: *AccountView, to: *AccountView, lamports: u64) Error!void {
+    if (from.data.len != 0) return error.M9_System_InvalidArgument;
+    if (lamports > from.lamports) return error.M9_System_ResultWithNegativeLamports;
+    try setLamports(from, from.lamports - lamports); // safe: bounded by the check above
+    const new_to = std.math.add(u64, to.lamports, lamports) catch return error.M9_System_ArithmeticOverflow;
+    try setLamports(to, new_to);
+}
+
 fn executeTransfer(ctx: *InvokeContext, lamports: u64) Error!void {
     const frame = ctx.currentFrame() orelse return error.M9_System_NoActiveFrame;
     if (frame.account_indices.len < 2) return error.M9_System_NotEnoughAccounts;
@@ -329,17 +419,10 @@ fn executeTransfer(ctx: *InvokeContext, lamports: u64) Error!void {
     const from = &ctx.tx.accounts[from_idx];
     const to = &ctx.tx.accounts[to_idx];
 
-    if (!from.is_writable) return error.M9_System_AccountNotWritable;
-    if (!to.is_writable) return error.M9_System_AccountNotWritable;
+    // Agave system_processor.rs transfer(): signer check FIRST, then
+    // transfer_verified (see its doc comment -- no upfront writable checks).
     if (!from.is_signer) return error.M9_System_MissingRequiredSignature;
-    if (!std.mem.eql(u8, &from.owner, &SYSTEM_PROGRAM_ID)) return error.M9_System_InvalidAccountData;
-    if (from.data.len != 0) return error.M9_System_InvalidAccountData;
-
-    if (lamports > from.lamports) return error.M9_System_InsufficientFunds;
-    // Saturating-safe arithmetic per agave; AccountView.lamports is u64.
-    from.lamports = std.math.sub(u64, from.lamports, lamports) catch return error.M9_System_InsufficientFunds;
-    const new_to = std.math.add(u64, to.lamports, lamports) catch return error.M9_System_ResultWithNegativeLamports;
-    to.lamports = new_to;
+    try transferVerified(from, to, lamports);
 }
 
 // ── Handler: Assign ───────────────────────────────────────────────────────
@@ -437,24 +520,25 @@ fn executeCreateAccountAllowPrefund(
     if (to_idx >= ctx.tx.accounts.len) return error.M9_System_AccountIndexOutOfBounds;
     const to = &ctx.tx.accounts[to_idx];
 
-    if (!to.is_writable) return error.M9_System_AccountNotWritable;
+    // Conformance M2.2: reordered + gained the missing already-in-use gate
+    // to match Agave's real create_account_allow_prefund() exactly:
+    // allocate_and_assign(to, ...) = allocate()?; assign()?. allocate()'s
+    // own is_signer check comes first (NOT an upfront writable check --
+    // there is none here in real Agave; "No account_already_in_use check"
+    // in the old comment conflated the LAMPORTS relaxation (real, SIMD-0312
+    // -specific) with allocate()'s own data/owner already-in-use gate
+    // (NOT relaxed -- still required) which `allocateAccountData` supplies.
     if (!to.is_signer) return error.M9_System_MissingRequiredSignature;
-    // No `account_already_in_use` check — that's the SIMD-0312 relaxation.
-
-    if (space > MAX_PERMITTED_DATA_LENGTH) return error.M9_System_InvalidAccountDataLength;
-
-    // Allocate first (matches native execCreateAccountAllowPrefund order:
-    // allocateAndAssign → then transfer). Resize to `space`, zero-fill.
-    if (to.data.len != space) {
-        const new_data = ctx.allocator.alloc(u8, @intCast(space)) catch
-            return error.M9_System_InvalidAccountDataLength;
-        @memset(new_data, 0);
-        to.data = new_data;
-    } else if (space > 0) {
-        @memset(to.data, 0);
-    }
-    // Assign owner.
-    to.owner = new_owner;
+    // allocateAccountData: data-non-empty||owner!=System -> AccountAlreadyInUse;
+    // space>MAX -> InvalidAccountDataLength; NOW ALSO checks writability
+    // itself (ReadonlyDataModified, matching set_data_length's real
+    // position -- see its own doc comment) before resizing+zeroing.
+    // set_owner()'s OWN separate writable check (ModifiedProgramId) is
+    // structurally unreachable after this succeeds: allocate() always runs
+    // before assign() in real Agave, and both require writable, so
+    // allocateAccountData's check is strictly the first one that CAN fire.
+    try allocateAccountData(ctx, to, space);
+    assignAccountOwner(to, &new_owner);
 
     // Transfer iff lamports > 0; requires a second `from` account at idx 1.
     if (lamports > 0) {
@@ -462,17 +546,8 @@ fn executeCreateAccountAllowPrefund(
         const from_idx = frame.account_indices[1];
         if (from_idx >= ctx.tx.accounts.len) return error.M9_System_AccountIndexOutOfBounds;
         const from = &ctx.tx.accounts[from_idx];
-
-        if (!from.is_writable) return error.M9_System_AccountNotWritable;
         if (!from.is_signer) return error.M9_System_MissingRequiredSignature;
-        if (!std.mem.eql(u8, &from.owner, &SYSTEM_PROGRAM_ID)) return error.M9_System_InvalidAccountData;
-        if (from.data.len != 0) return error.M9_System_InvalidAccountData;
-        if (lamports > from.lamports) return error.M9_System_InsufficientFunds;
-
-        from.lamports = std.math.sub(u64, from.lamports, lamports) catch return error.M9_System_InsufficientFunds;
-        const new_to_lam = std.math.add(u64, to.lamports, lamports) catch
-            return error.M9_System_ResultWithNegativeLamports;
-        to.lamports = new_to_lam;
+        try transferVerified(from, to, lamports);
     }
 }
 
@@ -486,45 +561,24 @@ fn executeCreateAccount(ctx: *InvokeContext, lamports: u64, space: u64, new_owne
     const from = &ctx.tx.accounts[from_idx];
     const to = &ctx.tx.accounts[to_idx];
 
-    if (!from.is_writable) return error.M9_System_AccountNotWritable;
-    if (!from.is_signer) return error.M9_System_MissingRequiredSignature;
-    if (!std.mem.eql(u8, &from.owner, &SYSTEM_PROGRAM_ID)) return error.M9_System_InvalidAccountData;
-    if (from.data.len != 0) return error.M9_System_InvalidAccountData;
-
-    if (!to.is_writable) return error.M9_System_AccountNotWritable;
-    if (!to.is_signer) return error.M9_System_MissingRequiredSignature;
-    // agave checks `account_already_in_use`: to must currently be empty
-    // (zero lamports, zero data, System-owned).
+    // Conformance M2.2: reordered to match Agave's real create_account()
+    // exactly (system_processor.rs:150-179): the lamports-in-use check runs
+    // FIRST, then allocate_and_assign (which itself gates on to.is_signer,
+    // THEN the data/owner already-in-use check `allocateAccountData`
+    // supplies -- previously MISSING here entirely, only the lamports check
+    // existed), THEN transfer(from -> to) LAST (previously ran first, before
+    // allocate/assign -- wrong order, and skipped the already-in-use gate).
     if (to.lamports != 0) return error.M9_System_AccountAlreadyInUse;
-    if (space > MAX_PERMITTED_DATA_LENGTH) return error.M9_System_InvalidAccountDataLength;
-    // to.owner is initially System (the loader-default for fresh PDAs);
-    // we change it to `new_owner` after the transfer + allocate.
+    if (!to.is_signer) return error.M9_System_MissingRequiredSignature;
+    // allocateAccountData now checks writability itself (ReadonlyDataModified,
+    // matching set_data_length's real position) -- set_owner()'s own later
+    // writable check is structurally unreachable after this succeeds; see
+    // allocateAccountData's doc comment.
+    try allocateAccountData(ctx, to, space);
+    assignAccountOwner(to, &new_owner);
 
-    if (lamports > from.lamports) return error.M9_System_InsufficientFunds;
-
-    // Transfer
-    from.lamports = std.math.sub(u64, from.lamports, lamports) catch return error.M9_System_InsufficientFunds;
-    const new_to = std.math.add(u64, to.lamports, lamports) catch return error.M9_System_ResultWithNegativeLamports;
-    to.lamports = new_to;
-
-    // Allocate: grow `to.data` to `space` bytes (zero-filled).
-    // r75-bug-class-b-create-account-allocate (2026-05-06): for fresh PDAs
-    // being created via Anchor `init`, `to.data.len == 0` pre-call. Agave's
-    // System::CreateAccount actively resizes the account's data vec; the
-    // M9 handler must do the same. We allocate via `ctx.allocator` (the
-    // per-dispatch arena — per replay_stage.zig:4288), which lives until
-    // the dispatch frame ends and `extractMutations` has captured the new
-    // bytes for commit to db.
-    if (to.data.len != space) {
-        const new_data = ctx.allocator.alloc(u8, @intCast(space)) catch
-            return error.M9_System_InvalidAccountDataLength;
-        @memset(new_data, 0);
-        to.data = new_data;
-    } else if (space > 0) {
-        @memset(to.data, 0);
-    }
-    // Assign owner.
-    to.owner = new_owner;
+    if (!from.is_signer) return error.M9_System_MissingRequiredSignature;
+    try transferVerified(from, to, lamports);
 }
 
 // ── Handler: Allocate ─────────────────────────────────────────────────────
@@ -632,6 +686,17 @@ fn allocateAccountData(ctx: *InvokeContext, a: *AccountView, space: u64) Error!v
         return error.M9_System_AccountAlreadyInUse;
     }
     if (space > MAX_PERMITTED_DATA_LENGTH) return error.M9_System_InvalidAccountDataLength;
+    // Conformance M2.2: `allocate()`'s final step, `account.set_data_length(
+    // space)`, is `can_data_be_resized` -> `can_data_be_changed`
+    // (transaction-context/src/instruction_accounts.rs:350-357, 338-348),
+    // which UNCONDITIONALLY checks writability before resizing (even a
+    // same-length "resize") -- ReadonlyDataModified, not the caller-side
+    // set_owner() writable check (ModifiedProgramId) this call is always
+    // followed by. Byte-level verified: 11 test-vectors fixtures expected
+    // ReadonlyDataModified(16) where Vexor returned ModifiedProgramId(12)
+    // -- the writable check was reached, at the wrong call site, with the
+    // wrong ordinal.
+    if (!a.is_writable) return error.M9_System_ReadonlyDataModified;
     if (space > 0) {
         const new_data = ctx.allocator.alloc(u8, @intCast(space)) catch
             return error.M9_System_InvalidAccountDataLength;
@@ -680,29 +745,28 @@ fn executeCreateAccountWithSeed(
     const from = &ctx.tx.accounts[from_idx];
     const to = &ctx.tx.accounts[to_idx];
 
-    // verify derived address (carrier #12 — no PDA marker).
+    // Conformance M2.2: reordered to match Agave's real
+    // CreateAccountWithSeed match arm + create_account() exactly (Address::
+    // create -> create_account(): lamports-in-use check FIRST, THEN
+    // allocate_and_assign (base-signer, then the data/owner already-in-use
+    // gate `allocateAccountData` supplies), THEN transfer(from -> to) LAST.
+    // Previously: base-signer check ran BEFORE the already-in-use check
+    // (wrong order -- 47 test-vectors fixtures expecting AccountAlreadyInUse
+    // got MissingRequiredSignature instead), and `to.is_writable` was
+    // checked upfront with the wrong ordinal (AccountNotWritable instead of
+    // set_owner()'s real ModifiedProgramId).
     try verifySeedAddress(&to.pubkey, base, seed, &new_owner);
-
-    // `base` must have signed (authority for allocate+assign on the new acct).
-    if (!frameSignerPresent(ctx, frame, base)) return error.M9_System_MissingRequiredSignature;
-
-    // createAccount: to must be empty (AccountAlreadyInUse if it holds lamports).
-    if (!to.is_writable) return error.M9_System_AccountNotWritable;
     if (to.lamports != 0) return error.M9_System_AccountAlreadyInUse;
-
-    // allocate_and_assign(to, space, owner) then transfer(from→to, lamports).
+    if (!frameSignerPresent(ctx, frame, base)) return error.M9_System_MissingRequiredSignature;
+    // allocateAccountData now checks writability itself (ReadonlyDataModified,
+    // matching set_data_length's real position) -- set_owner()'s own later
+    // writable check is structurally unreachable after this succeeds; see
+    // allocateAccountData's doc comment.
     try allocateAccountData(ctx, to, space);
     assignAccountOwner(to, &new_owner);
 
-    // transfer requires `from` to be a system-owned, zero-data, signing source.
-    if (!from.is_writable) return error.M9_System_AccountNotWritable;
     if (!from.is_signer) return error.M9_System_MissingRequiredSignature;
-    if (!std.mem.eql(u8, &from.owner, &SYSTEM_PROGRAM_ID)) return error.M9_System_InvalidAccountData;
-    if (from.data.len != 0) return error.M9_System_InvalidAccountData;
-    if (lamports > from.lamports) return error.M9_System_InsufficientFunds;
-    from.lamports = std.math.sub(u64, from.lamports, lamports) catch return error.M9_System_InsufficientFunds;
-    to.lamports = std.math.add(u64, to.lamports, lamports) catch
-        return error.M9_System_ResultWithNegativeLamports;
+    try transferVerified(from, to, lamports);
 }
 
 // ── Handler: AllocateWithSeed (variant 9) ──────────────────────────────────
@@ -804,14 +868,12 @@ fn executeTransferWithSeed(
     // the other 3 with-seed variants use, not an independent derivation).
     try verifySeedAddress(&from.pubkey, &base.pubkey, from_seed, from_owner);
 
-    // transfer_verified: from must carry no data, sufficient funds.
-    if (!from.is_writable) return error.M9_System_AccountNotWritable;
-    if (!to.is_writable) return error.M9_System_AccountNotWritable;
-    if (from.data.len != 0) return error.M9_System_InvalidAccountData;
-    if (lamports > from.lamports) return error.M9_System_InsufficientFunds;
-    from.lamports = std.math.sub(u64, from.lamports, lamports) catch return error.M9_System_InsufficientFunds;
-    to.lamports = std.math.add(u64, to.lamports, lamports) catch
-        return error.M9_System_ResultWithNegativeLamports;
+    // Conformance M2.2: replaced the upfront writable checks + wrong
+    // InvalidAccountData mapping with `transferVerified` (see its doc
+    // comment) -- matches Agave's real transfer_with_seed() -> transfer_verified()
+    // tail exactly (base-signer + address-derivation already matched before
+    // this fix; only the lamport-movement tail was wrong).
+    try transferVerified(from, to, lamports);
 }
 
 // ── Nonce state (de)serialization — mirror of native/nonce.zig ─────────────
@@ -1099,7 +1161,13 @@ test "M9 system: Transfer rejects insufficient funds" {
     var data: [12]u8 = undefined;
     std.mem.writeInt(u32, data[0..4], 2, .little);
     std.mem.writeInt(u64, data[4..12], 30, .little);
-    try t.expectError(error.M9_System_InsufficientFunds, execute(h.ctx, &data));
+    // Conformance M2.2: `transferVerified` now raises the SAME error name
+    // real Agave's transfer_verified() literally does at this exact check
+    // (system_processor.rs's explicit `SystemError::ResultWithNegativeLamports`
+    // pre-check, NOT InsufficientFunds -- both decode to the same Custom(1)
+    // via native_error_map.zig, so this rename is not a behavior change, it
+    // corrects the error NAME to match the real call site).
+    try t.expectError(error.M9_System_ResultWithNegativeLamports, execute(h.ctx, &data));
 }
 
 test "M9 system: Assign happy path" {
@@ -1385,6 +1453,36 @@ test "vex-2026-07-16-seedlen-ovf: AssignWithSeed with seed_len=maxInt(u64) rejec
     try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
 }
 
+test "vex-2026-07-17-seed-utf8: AssignWithSeed with a non-UTF8 seed rejects with InvalidInstructionData" {
+    // Conformance M2.2, byte-level verified against system/9c2b8822...
+    // 3246859.fix: real Agave's bincode `String` seed deserialization
+    // requires valid UTF-8 and fails BEFORE address derivation; zbpf's raw-
+    // byte-slice seed decode previously had no such check, so it proceeded
+    // to (legitimately) fail address derivation instead -- the wrong error.
+    const t = std.testing;
+    const seed = [_]u8{ 0xef, 0xbe, 0xa1, 0xc2, 0xff, 0xff }; // 0xff: not a valid UTF-8 lead byte
+    var data: [4 + 32 + 8 + seed.len + 32]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 10, .little); // AssignWithSeed
+    @memset(data[4..36], 0xAB); // base
+    std.mem.writeInt(u64, data[36..44], seed.len, .little);
+    @memcpy(data[44 .. 44 + seed.len], &seed);
+    @memset(data[44 + seed.len ..][0..32], 0xCD); // owner
+    try t.expectError(error.M9_System_InvalidInstructionData, decode(&data));
+}
+
+test "vex-2026-07-17-seed-utf8: AssignWithSeed with a valid-UTF8 seed still decodes (no false rejection)" {
+    const t = std.testing;
+    const seed = "a perfectly ordinary seed";
+    var data: [4 + 32 + 8 + seed.len + 32]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 10, .little);
+    @memset(data[4..36], 0xAB);
+    std.mem.writeInt(u64, data[36..44], seed.len, .little);
+    @memcpy(data[44 .. 44 + seed.len], seed);
+    @memset(data[44 + seed.len ..][0..32], 0xCD);
+    const ix = try decode(&data);
+    try t.expectEqualStrings(seed, ix.assign_with_seed.seed);
+}
+
 test "vex-2026-07-16-seedlen-ovf: TransferWithSeed with seed_len=maxInt(u64) rejects cleanly" {
     const t = std.testing;
     // TransferWithSeed body = data[4..]; seed_len lives at body[8..16] i.e.
@@ -1436,7 +1534,17 @@ fn deriveWithSeedWithMarker(base: *const Pubkey32, seed: []const u8, owner: *con
 test "M9 system: TransferWithSeed succeeds when `from` = SHA256(base|seed|owner), NO marker (carrier #12 parity)" {
     const t = std.testing;
     const base_pk = [_]u8{0x51} ** 32;
-    const from_owner = [_]u8{0x52} ** 32;
+    // Conformance M2.2: `from_owner` is the address-DERIVATION parameter
+    // (part of the SHA256 formula), a logically separate concept from the
+    // account's actual STORED owner -- but real Agave's own happy-path test
+    // (system_processor.rs test_transfer_with_seed) sets BOTH to
+    // system_program::id(), because `setLamports`'s
+    // is_owned_by_current_program() check (see its doc comment) requires
+    // the account's REAL stored owner to be System for a debit to succeed.
+    // The pre-fix version of this test used an unrelated random owner for
+    // both, which happened to pass only because the old code never checked
+    // ownership on the debit side at all -- not a realistic scenario.
+    const from_owner = SYSTEM_PROGRAM_ID;
     const seed = "vex-transfer-with-seed-test";
     const from_pk = deriveWithSeedNoMarker(&base_pk, seed, &from_owner);
 
