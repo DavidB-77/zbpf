@@ -334,6 +334,19 @@ pub const InvokeContext = struct {
     /// FeatureSet) → no trailer, byte-identical to baseline. Set per-dispatch in
     /// v2_dispatch.zig; read by cpi.zig when it builds SerializeConfig for a CPI.
     direct_account_pointers_active: bool = false,
+    /// SIMD-0312 create_account_allow_prefund (System variant 13). Verified
+    /// against agave-4.3.0-alpha.1-src/programs/system/src/system_processor.rs
+    /// :528-537 (`SystemInstruction::CreateAccountAllowPrefund` match arm):
+    /// `if !invoke_context.get_feature_set().create_account_allow_prefund {
+    /// return Err(InstructionError::InvalidInstructionData); }` runs BEFORE
+    /// any account access. Default false (pre-activation / no live
+    /// FeatureSet), matching every other SIMD gate above. Conformance M2.2
+    /// finding: `system_program.zig`'s CreateAccountAllowPrefund handler had
+    /// no gate check at all (executed unconditionally on wire shape alone) --
+    /// found via 61 `test-vectors` fixtures expecting InvalidInstructionData
+    /// (gate inactive in that fixture's FeatureSet) where Vexor instead
+    /// executed and succeeded.
+    create_account_allow_prefund_active: bool = false,
 
     /// (M6 RFC `RFC-invoke-ctx-syscall-bindings.md`) Active memory map for
     /// syscall pointer translation. `*anyopaque` to break the otherwise

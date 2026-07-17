@@ -90,6 +90,13 @@ pub const Error = error{
     // the failure surfaces auditable.
     M9_System_InvalidArgument,
     M9_System_InvalidAccountOwner,
+    // Conformance M2.2: the three `set_owner()` preconditions (Agave
+    // transaction-context/src/instruction_accounts.rs:91-111 -- "only the
+    // owner can assign a new owner" / "only if writable" / "only if the
+    // data is zero-initialized or empty"), all three of which return this
+    // SAME ordinal. See executeAssign's doc comment for the fixture this
+    // was found from.
+    M9_System_ModifiedProgramId,
 };
 
 pub const MAX_PERMITTED_DATA_LENGTH: u64 = 10 * 1024 * 1024;
@@ -338,6 +345,16 @@ fn executeTransfer(ctx: *InvokeContext, lamports: u64) Error!void {
 // ── Handler: Assign ───────────────────────────────────────────────────────
 // Mirrors agave system_processor.rs assign() at:194-228.
 // Pre: 1 account in borrow set, account is signer and writable.
+/// True if every byte in `data` is zero (Agave's `is_zeroed`, transaction-
+/// context/src/instruction_accounts.rs, consulted by `set_owner` -- see
+/// `executeAssign`'s doc comment). Empty data counts as zeroed.
+fn isZeroed(data: []const u8) bool {
+    for (data) |b| {
+        if (b != 0) return false;
+    }
+    return true;
+}
+
 fn executeAssign(ctx: *InvokeContext, new_owner: Pubkey32) Error!void {
     const frame = ctx.currentFrame() orelse return error.M9_System_NoActiveFrame;
     if (frame.account_indices.len < 1) return error.M9_System_NotEnoughAccounts;
@@ -351,10 +368,26 @@ fn executeAssign(ctx: *InvokeContext, new_owner: Pubkey32) Error!void {
     // FIRST, so Assign(owner) on an account already owned by `owner` but NOT
     // signed returned MissingRequiredSignature where the cluster returns Ok —
     // a failed-tx-vs-success divergence. The differential KAT ("diff c") caught
-    // it. Agave's assign() does NOT check writability (the message processor /
-    // borrow enforces it); we mirror that to stay byte-identical to native.
+    // it.
     if (std.mem.eql(u8, &a.owner, &new_owner)) return; // no work to do
     if (!a.is_signer) return error.M9_System_MissingRequiredSignature;
+    // Conformance M2.2 (2026-07-16): `assign()` calls `account.set_owner()`
+    // (Agave transaction-context/src/instruction_accounts.rs:91-111), which
+    // re-checks THREE preconditions before mutating -- all missing here
+    // pre-fix (the stale comment above claimed "Agave's assign() does NOT
+    // check writability," which was true of `assign()` ITSELF but false of
+    // `set_owner()`, the function `assign()` actually calls to do the
+    // mutation): (1) the account must currently be owned by THIS program
+    // (System) -- "only the owner can assign a new owner"; (2) the account
+    // must be writable; (3) the account's data must be all-zero (or empty)
+    // -- "you can only reassign ownership of an empty account," preventing
+    // an attacker from grabbing ownership of a populated account. Found via
+    // 59 `test-vectors` fixtures expecting ModifiedProgramId where Vexor
+    // instead blindly reassigned ownership on a non-empty-data account
+    // (e.g. system/4e1f6f66...fix: `to`-account data_len=14600, non-zero).
+    if (!std.mem.eql(u8, &a.owner, &SYSTEM_PROGRAM_ID)) return error.M9_System_ModifiedProgramId;
+    if (!a.is_writable) return error.M9_System_ModifiedProgramId;
+    if (!isZeroed(a.data)) return error.M9_System_ModifiedProgramId;
     a.owner = new_owner;
 }
 
@@ -392,6 +425,11 @@ fn executeCreateAccountAllowPrefund(
     space: u64,
     new_owner: Pubkey32,
 ) Error!void {
+    // Agave system_processor.rs:528-531 -- the feature-gate check is the
+    // FIRST thing in this match arm, before even the account-count check.
+    // See InvokeContext.create_account_allow_prefund_active's doc comment.
+    if (!ctx.create_account_allow_prefund_active) return error.M9_System_InvalidInstructionData;
+
     const frame = ctx.currentFrame() orelse return error.M9_System_NoActiveFrame;
     // At minimum need the `to` account at index 0.
     if (frame.account_indices.len < 1) return error.M9_System_NotEnoughAccounts;
@@ -1073,6 +1111,48 @@ test "M9 system: Assign happy path" {
     try t.expectEqual(@as(u8, 0xab), h.accounts[0].owner[0]);
 }
 
+test "M9 system: Assign REJECTS non-empty-data account with ModifiedProgramId (real vector: system/4e1f6f66...fix)" {
+    const t = std.testing;
+    var new_owner: Pubkey32 = std.mem.zeroes(Pubkey32);
+    new_owner[0] = 0xab;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 8, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = true },
+    });
+    defer h.deinit();
+    // Non-zero data: real Agave's set_owner requires the data be all-zero
+    // (or empty) before an owner reassignment is allowed.
+    h.ctx.tx.accounts[0].data[0] = 0x42;
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var data: [4 + 32]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little);
+    @memcpy(data[4..36], &new_owner);
+    try t.expectError(error.M9_System_ModifiedProgramId, execute(h.ctx, &data));
+    // Owner must NOT have changed.
+    try t.expectEqual(SYSTEM_PROGRAM_ID, h.accounts[0].owner);
+}
+
+test "M9 system: Assign REJECTS an account not currently owned by System (ModifiedProgramId)" {
+    const t = std.testing;
+    var new_owner: Pubkey32 = std.mem.zeroes(Pubkey32);
+    new_owner[0] = 0xab;
+    var not_system: Pubkey32 = std.mem.zeroes(Pubkey32);
+    not_system[0] = 0x77;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = not_system, .is_writable = true, .is_signer = true },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var data: [4 + 32]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little);
+    @memcpy(data[4..36], &new_owner);
+    try t.expectError(error.M9_System_ModifiedProgramId, execute(h.ctx, &data));
+    try t.expectEqual(not_system, h.accounts[0].owner);
+}
+
 test "M9 system: Allocate happy path GROWS a fresh (data_len=0) account" {
     const t = std.testing;
     // Canonical Agave allocate(): a FRESH (data.len==0), system-owned, signed
@@ -1172,6 +1252,58 @@ test "M9 system: CreateAccount (tag=0) transfers, allocates, assigns" {
     try t.expectEqual(@as(u8, 0x7e), h.ctx.tx.accounts[1].owner[0]);
     // Free the arena-style resize buffer (test harness uses gpa).
     h.ctx.allocator.free(h.ctx.tx.accounts[1].data);
+}
+
+test "M9 system: CreateAccountAllowPrefund (tag=13) REJECTS with InvalidInstructionData when the SIMD-0312 gate is inactive" {
+    // Conformance M2.2: real Agave checks `feature_set.create_account_allow_prefund`
+    // as the FIRST thing in this match arm (system_processor.rs:528-531) --
+    // 61 `test-vectors` fixtures expected this and Vexor instead executed
+    // the instruction unconditionally (no gate check existed at all).
+    const t = std.testing;
+    var new_owner: Pubkey32 = std.mem.zeroes(Pubkey32);
+    new_owner[0] = 0x7e;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = true },
+    });
+    defer h.deinit();
+    // Default: h.ctx.create_account_allow_prefund_active == false (pre-activation).
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var data: [4 + 8 + 8 + 32]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 13, .little);
+    std.mem.writeInt(u64, data[4..12], 0, .little); // lamports=0, no `from` account needed
+    std.mem.writeInt(u64, data[12..20], 0, .little); // space=0
+    @memcpy(data[20..52], &new_owner);
+    try t.expectError(error.M9_System_InvalidInstructionData, execute(h.ctx, &data));
+    // Account must be UNTOUCHED (the gate check runs before any account access).
+    try t.expectEqual(SYSTEM_PROGRAM_ID, h.accounts[0].owner);
+    try t.expectEqual(@as(u64, 1), h.accounts[0].lamports);
+}
+
+test "M9 system: CreateAccountAllowPrefund (tag=13) succeeds when the SIMD-0312 gate is active" {
+    const t = std.testing;
+    var new_owner: Pubkey32 = std.mem.zeroes(Pubkey32);
+    new_owner[0] = 0x7e;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = true },
+    });
+    defer h.deinit();
+    h.ctx.create_account_allow_prefund_active = true;
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    const space: u64 = 16;
+    var data: [4 + 8 + 8 + 32]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 13, .little);
+    std.mem.writeInt(u64, data[4..12], 0, .little); // lamports=0
+    std.mem.writeInt(u64, data[12..20], space, .little);
+    @memcpy(data[20..52], &new_owner);
+    try execute(h.ctx, &data);
+    try t.expectEqual(@as(u64, 1), h.accounts[0].lamports); // prefund untouched (no `from`, lamports=0)
+    try t.expectEqual(@as(usize, space), h.ctx.tx.accounts[0].data.len);
+    try t.expectEqual(@as(u8, 0x7e), h.ctx.tx.accounts[0].owner[0]);
+    h.ctx.allocator.free(h.ctx.tx.accounts[0].data);
 }
 
 // ── vex-2026-07-16-seedlen-ovf regression KATs ───────────────────────────────
