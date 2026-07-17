@@ -72,8 +72,19 @@ pub const vm = struct {
     pub const v2_program_cache = @import("vm/v2_program_cache.zig");
     pub const dispatch_mode = @import("vm/dispatch_mode.zig");
     pub const trace = @import("vm/trace.zig");
+    pub const precompiles = @import("vm/precompiles.zig");
 };
 
 pub const Executable = vm.elf.Executable;
 pub const SysvarCache = vm.sysvar_cache.SysvarCache;
 pub const V2ProgramCache = vm.v2_program_cache.V2ProgramCache;
+
+// M2.3 (vexor-conformance) addition: Ed25519/secp256k1/secp256r1 precompile
+// verification, calling Vexor's real `vex_crypto` verify functions (via the
+// already-wired `zolcrypt` re-exports in `src/crypto/compat.zig` -- see
+// `vm/precompiles.zig`'s module doc for the byte-identity confirmation
+// against the live validator's `vex_crypto` tree). Top-level convenience
+// re-export, matching the `dispatchBuiltinNamed`/`builtinsResolver` pattern
+// above.
+pub const isPrecompileProgram = vm.precompiles.isPrecompile;
+pub const verifyPrecompile = vm.precompiles.verify;
