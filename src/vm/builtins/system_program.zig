@@ -63,13 +63,26 @@ pub const Error = error{
     M9_System_InvalidProgramId,
     M9_System_InvalidAccountData,
     M9_System_InvalidAccountDataLength,
-    M9_System_MaxSeedLengthExceeded,
+    // Conformance Lane C (2026-07-17): renamed from the removed
+    // `M9_System_MaxSeedLengthExceeded` -- see `verifySeedAddress`'s doc
+    // comment for the full citation. This is `solana_address::AddressError::
+    // MaxSeedLengthExceeded` (discriminant 0) reinterpreted as
+    // `InstructionError::Custom(0)` via `Address::create`'s own "incorrect
+    // but existing behavior" `e as u64` cast (system_processor.rs:52,
+    // comment at :49-50) -- a COMPLETELY DIFFERENT real-Agave code path
+    // than `solana_system_interface::error::SystemError::
+    // MaxSeedLengthExceeded` (that variant is declared in the interface
+    // crate but never actually raised anywhere in
+    // system_processor.rs/system_instruction.rs -- confirmed by grep
+    // against agave-4.3.0-alpha.1-src -- so the old name/mapping here was
+    // aliasing this real, live condition onto a dead enum variant's Custom
+    // code).
+    M9_System_AddressCreateMaxSeedLengthExceeded,
     M9_System_AddressWithSeedMismatch,
     M9_System_NonceNoRecentBlockhashes,
     M9_System_NonceBlockhashNotExpired,
     M9_System_NonceUnauthorized,
     M9_System_MissingRequiredSignature,
-    M9_System_AccountNotWritable,
     M9_System_InsufficientFunds,
     M9_System_VariantPending_CreateAccount,
     M9_System_VariantPending_CreateAccountWithSeed,
@@ -598,35 +611,27 @@ fn executeAllocate(ctx: *InvokeContext, space: u64) Error!void {
     // Agave system_processor.rs allocate():75-101 — exact order:
     //   (1) authority must sign, (2) AccountAlreadyInUse if !data.is_empty()
     //   OR owner != system, (3) space > MAX → InvalidAccountDataLength,
-    //   (4) set_data_length(space).
+    //   (4) set_data_length(space) -- which is where the writability check
+    //   ACTUALLY lives (can_data_be_resized -> can_data_be_changed,
+    //   ReadonlyDataModified), last, not upfront.
+    //
+    // Conformance Lane C (2026-07-17): this handler used to duplicate
+    // allocateAccountData's body inline with an extra, wrongly-positioned
+    // `!a.is_writable -> M9_System_AccountNotWritable` check run BEFORE
+    // steps (2)/(3) -- a fictional ordinal (no Agave InstructionError named
+    // "AccountNotWritable") that also pre-empted the real
+    // AccountAlreadyInUse/InvalidAccountDataLength checks whenever a
+    // fixture's account happened to be non-writable AND already-in-use (or
+    // over MAX_PERMITTED_DATA_LENGTH). 45 test-vectors fixtures caught
+    // this: expected Custom(0)/Custom(3)/ReadonlyDataModified depending on
+    // which OTHER precondition the fixture's account state actually hit
+    // first, all conflated under one wrong ordinal. Now delegates to
+    // allocateAccountData, the shared primitive that already has the
+    // correct order (used by CreateAccountWithSeed/AllocateWithSeed/
+    // CreateAccountAllowPrefund) instead of a second, buggy copy of the
+    // same logic.
     if (!a.is_signer) return error.M9_System_MissingRequiredSignature;
-    if (!a.is_writable) return error.M9_System_AccountNotWritable;
-
-    // task#15 FIX 2 (2026-06-11): the combined already-in-use guard. The
-    // carrier-14 fix (2026-06-11) correctly let Allocate GROW a FRESH
-    // (data.len==0) system-owned account, but it dropped the canonical
-    // `!data.is_empty()` half of Agave's guard — so it would also silently
-    // grow/zero an account that ALREADY holds data, where Agave + FD +
-    // native/system_v2.allocate() return AccountAlreadyInUse. The differential
-    // KAT (kat_system_cpi_native_diff "diff b") caught the divergence. Restore
-    // the full guard: reject unless the account is BOTH empty AND system-owned.
-    // carrier-14 (data.len==0, system-owned) still passes and grows.
-    if (a.data.len != 0 or !std.mem.eql(u8, &a.owner, &SYSTEM_PROGRAM_ID)) {
-        return error.M9_System_AccountAlreadyInUse;
-    }
-    if (space > MAX_PERMITTED_DATA_LENGTH) return error.M9_System_InvalidAccountDataLength;
-
-    // set_data_length(space): grow the fresh (len==0) buffer to `space`,
-    // zero-filled. carrier #14 (@414706899): Metaplex
-    // create_or_allocate_account_raw on a prefunded PDA does
-    // Transfer→Allocate(space)→Assign via invoke_signed; pre-carrier-14 this
-    // rejected the 0→679 resize → M7_BuiltinFailed → divergence.
-    if (space > 0) {
-        const new_data = ctx.allocator.alloc(u8, @intCast(space)) catch
-            return error.M9_System_InvalidAccountDataLength;
-        @memset(new_data, 0);
-        a.data = new_data;
-    }
+    try allocateAccountData(ctx, a, space);
 }
 
 // ── WithSeed family (task#15 FIX 2, 2026-06-11) ────────────────────────────
@@ -650,20 +655,52 @@ const PDA_MARKER = "ProgramDerivedAddress"; // 21 bytes
 /// create_with_seed. Appending it derives the wrong address → every
 /// createAccountWithSeed (stake/nonce/derived accounts) hits
 /// AddressWithSeedMismatch → Vexor rolls back a tx the cluster executed.
+///
+/// Conformance Lane C (2026-07-17): VERIFIED against
+/// agave-4.3.0-alpha.1-src's real call chain, both preconditions below.
+/// `Address::create` (system_processor.rs:43-72) calls
+/// `Pubkey::create_with_seed(base, seed, owner).map_err(|e| e as u64)?`
+/// (:52) — its own doc comment (:49-50) flags this exact cast as
+/// "incorrect, but it's the existing behavior" (must be preserved
+/// byte-for-byte for consensus). `solana_address::AddressError` (aka
+/// `PubkeyError`, solana-address-2.6.1/src/error.rs:5-10) declares
+/// `MaxSeedLengthExceeded=0, InvalidSeeds=1, IllegalOwner=2` in enum
+/// order; `Pubkey::create_with_seed` itself (solana-address-2.6.1/src/
+/// lib.rs:283-301) raises `MaxSeedLengthExceeded` for `seed.len() >
+/// MAX_SEED_LEN(32)` and `IllegalOwner` for an owner ending in the PDA
+/// marker. The `e as u64` cast yields the bare discriminant (0 or 2),
+/// which then flows through `InstructionError::from<T: ToPrimitive>`
+/// (solana-instruction-error-2.3.0/src/lib.rs:360-406): none of that
+/// impl's named builtin constants match (they are all `n << 32` for
+/// n>=1, per solana-program-error-3.0.1/src/lib.rs:15-39), so it falls to
+/// the `_` arm — `error >> 32 == 0` is true for both 0 and 2, giving
+/// `InstructionError::Custom(error as u32)` in BOTH cases: Custom(0) for
+/// too-long-seed, Custom(2) for IllegalOwner. This is a real, confirmed
+/// Agave quirk, not a guess.
 fn verifySeedAddress(
     expected: *const Pubkey32,
     base: *const Pubkey32,
     seed: []const u8,
     owner: *const Pubkey32,
 ) Error!void {
-    // MAX_SEED_LEN = 32 (Agave). FD: too-long seed → MaxSeedLengthExceeded.
-    if (seed.len > 32) return error.M9_System_MaxSeedLengthExceeded;
+    // MAX_SEED_LEN = 32 (Agave). See doc comment above: real Agave's
+    // AddressError::MaxSeedLengthExceeded (discriminant 0) reinterprets as
+    // InstructionError::Custom(0) via Address::create's legacy `e as u64`
+    // cast -- NOT SystemError::MaxSeedLengthExceeded (Custom(4), a
+    // different enum, never actually raised by the real processor).
+    if (seed.len > 32) return error.M9_System_AddressCreateMaxSeedLengthExceeded;
 
     // IllegalOwner guard (FD fd_pubkey_utils.c memcmp(owner+11, marker, 21)):
     // owner must NOT end with the PDA marker, else create_with_seed could
     // collide into PDA space. owner[11..32] is the trailing 21 bytes.
+    // Custom(2) via the SAME legacy cast as the seed-length check above
+    // (IllegalOwner discriminant=2) -- already correctly mapped here
+    // (`M9_System_InvalidProgramId` -> custom(2)) before this pass; the
+    // name is a historical misnomer (this is IllegalOwner, not a real
+    // InvalidProgramId condition) but the numeric mapping was already
+    // right, left unrenamed to keep this fix's diff minimal/scoped.
     if (std.mem.eql(u8, owner[11..32], PDA_MARKER)) {
-        return error.M9_System_InvalidProgramId; // IllegalOwner
+        return error.M9_System_InvalidProgramId; // IllegalOwner -> Custom(2)
     }
 
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -790,8 +827,20 @@ fn executeAllocateWithSeed(
     if (idx >= ctx.tx.accounts.len) return error.M9_System_AccountIndexOutOfBounds;
     const a = &ctx.tx.accounts[idx];
 
+    // Conformance Lane C (2026-07-17): matches system_processor.rs's real
+    // AllocateWithSeed arm (:498-519) exactly -- Address::create (the seed
+    // derivation) FIRST, then allocate_and_assign() = allocate() [signer
+    // check FIRST via `address.is_signer(signers)`, THEN
+    // AccountAlreadyInUse/InvalidAccountDataLength/writable via
+    // set_data_length -- see allocate()'s own doc comment,
+    // system_processor.rs:75-101]. The removed upfront
+    // `!a.is_writable -> M9_System_AccountNotWritable` check (a fictional
+    // ordinal, same bug class as executeAllocate's) ran BEFORE the signer
+    // check, giving MissingRequiredSignature-expected fixtures the wrong
+    // ordinal too, on top of pre-empting AccountAlreadyInUse/
+    // InvalidAccountDataLength the same way executeAllocate's did. 12
+    // test-vectors fixtures caught this (all AllocateWithSeed, tag=9).
     try verifySeedAddress(&a.pubkey, base, seed, &new_owner);
-    if (!a.is_writable) return error.M9_System_AccountNotWritable;
     if (!frameSignerPresent(ctx, frame, base)) return error.M9_System_MissingRequiredSignature;
 
     try allocateAccountData(ctx, a, space);
@@ -917,15 +966,42 @@ const NonceVersions = struct {
     inner: NonceInner,
 };
 
-/// Decode 80-byte nonce account data. Mirrors native/nonce.zig decodeNonceState.
+/// Decode nonce account data. Mirrors native/nonce.zig decodeNonceState.
+///
+/// Conformance Lane C (2026-07-17): the previous version of this function
+/// rejected any account with data.len < 80 as InvalidAccountData
+/// unconditionally. Real Agave's `get_state::<Versions>()` (transaction-
+/// context/src/instruction_accounts.rs:253-255) is `bincode::deserialize`,
+/// which is VARIABLE-length, not fixed-80-byte: `Versions` is a 2-variant
+/// enum (Legacy/Current, each `Box<State>`) and `State` is itself a
+/// 2-variant enum (Uninitialized/Initialized(Data)) -- bincode enums encode
+/// as a u32 discriminant + payload, so decoding `Legacy(Uninitialized)` or
+/// `Current(Uninitialized)` consumes only 4+4=8 bytes total (no `Data`
+/// payload to read), while `Initialized(Data)` needs the full 4+4+32+32+8=80.
+/// `bincode::deserialize` also does not error on unconsumed trailing bytes,
+/// so a >8-but-<80-byte Uninitialized account decodes fine too. 10
+/// test-vectors fixtures (all UpgradeNonceAccount against a short,
+/// System-owned, writable account) caught this: the fixed-80-byte gate
+/// rejected them as InvalidAccountData before ever reaching
+/// executeUpgradeNonce's `Versions::upgrade()` semantics, where real Agave
+/// successfully decodes `Legacy(Uninitialized)` and `upgrade()` returns
+/// `None` for that case (versions.rs:65-70) -> `InstructionError::
+/// InvalidArgument` (system_processor.rs:483-484), not InvalidAccountData.
 fn decodeNonceState(data: []const u8) Error!NonceVersions {
-    if (data.len < NONCE_STATE_SERIALIZED_SIZE) return error.M9_System_InvalidAccountData;
+    // Outer Versions tag (4 bytes) + inner State tag (4 bytes) = 8-byte
+    // minimum for ANY valid decode, matching bincode's own u32-discriminant
+    // encoding for both nested enums.
+    if (data.len < 8) return error.M9_System_InvalidAccountData;
     const ver_tag = std.mem.readInt(u32, data[0..4], .little);
     const state_tag = std.mem.readInt(u32, data[4..8], .little);
 
     const inner: NonceInner = switch (@as(NonceStateKind, @enumFromInt(state_tag))) {
         .uninitialized => .uninitialized,
         .initialized => blk: {
+            // Only the Initialized variant carries the 72-byte Data payload
+            // (authority + durable_nonce + lamports_per_signature) -- this
+            // is the ONE case that genuinely needs all 80 bytes.
+            if (data.len < NONCE_STATE_SERIALIZED_SIZE) return error.M9_System_InvalidAccountData;
             var nd = NonceData{
                 .authority = undefined,
                 .durable_nonce = undefined,
@@ -1135,6 +1211,58 @@ fn executeUpgradeNonce(ctx: *InvokeContext) Error!void {
     }
 }
 
+test "M9 system: UpgradeNonceAccount on a SHORT (8-byte) System-owned writable account decodes as Legacy(Uninitialized) and returns InvalidArgument, not InvalidAccountData" {
+    // Conformance Lane C (2026-07-17): real Agave's `get_state::<Versions>()`
+    // (bincode::deserialize) is variable-length -- `Legacy(Uninitialized)`
+    // needs only the outer Versions tag (4 bytes) + inner State tag (4
+    // bytes) = 8 bytes total, no further payload. decodeNonceState used to
+    // reject ANY account with data.len < 80 as InvalidAccountData
+    // unconditionally, so this exact on-chain-representable state (a
+    // fresh, never-initialized, System-owned nonce account smaller than
+    // the eventual 80-byte layout) never reached
+    // `Versions::upgrade()`'s real semantics: `Legacy(Uninitialized).
+    // upgrade()` returns `None` (versions.rs upgrade(): "An Uninitialized
+    // legacy nonce cannot verify a durable transaction... no need to
+    // upgrade") -> processor maps `None` -> `InstructionError::
+    // InvalidArgument` (system_processor.rs:483-484). 10 test-vectors
+    // fixtures (all UpgradeNonceAccount, all data_len<80,
+    // owner=SYSTEM_PROGRAM_ID, writable) caught this (real vector family:
+    // system/4a19c19c...fix and 9 siblings).
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1_000_000, .data_len = 8, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+    });
+    defer h.deinit();
+    // data is already zero-filled by Harness.init -> ver_tag=0 (legacy),
+    // state_tag=0 (uninitialized).
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var ix_data: [4]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 12, .little); // UpgradeNonceAccount
+    try t.expectError(error.M9_System_InvalidArgument, execute(h.ctx, &ix_data));
+    // Data must be UNCHANGED (no state transition on a rejected upgrade).
+    try t.expectEqualSlices(u8, &([_]u8{0} ** 8), h.ctx.tx.accounts[0].data);
+}
+
+test "M9 system: UpgradeNonceAccount on a 4-byte (too short even for the 8-byte minimum) account still returns InvalidAccountData (genuine decode failure, unaffected by the variable-length fix)" {
+    // Regression lock: the variable-length decode fix must NOT loosen the
+    // real 8-byte floor (outer Versions tag + inner State tag) -- a buffer
+    // that can't even hold both u32 discriminants is a genuine bincode
+    // decode failure in real Agave too.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1_000_000, .data_len = 4, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var ix_data: [4]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 12, .little); // UpgradeNonceAccount
+    try t.expectError(error.M9_System_InvalidAccountData, execute(h.ctx, &ix_data));
+}
+
 pub fn selfTest() bool {
     return COMPUTE_UNITS == 150;
 }
@@ -1323,6 +1451,55 @@ test "M9 system: AssignWithSeed REJECTS non-empty-data account with ModifiedProg
     try t.expectEqual(SYSTEM_PROGRAM_ID, h.ctx.tx.accounts[0].owner);
 }
 
+test "M9 system: AssignWithSeed with a 358-byte seed returns AddressCreateMaxSeedLengthExceeded (Custom(0)), not the unrelated SystemError::MaxSeedLengthExceeded (Custom(4))" {
+    // Conformance Lane C (2026-07-17), previously flagged open/unconfirmed
+    // in RESULTS-M2.md, root-caused this pass via direct trace of
+    // agave-4.3.0-alpha.1-src: `Address::create` (system_processor.rs:
+    // 43-72) derives via `Pubkey::create_with_seed(base, seed, owner).
+    // map_err(|e| e as u64)?` -- its own comment (:49-50) discloses this
+    // cast as "incorrect, but it's the existing behavior" (must be
+    // replicated for consensus). `solana_address::AddressError::
+    // MaxSeedLengthExceeded` is discriminant 0 (solana-address-2.6.1/src/
+    // error.rs:5-10); cast to u64 it is 0, which does not match any of
+    // `InstructionError::From<T: ToPrimitive>`'s named builtin constants
+    // (all `n << 32`, n>=1 -- solana-program-error-3.0.1/src/lib.rs:15-39)
+    // so it falls to the generic-Custom-error fallback arm
+    // (solana-instruction-error-2.3.0/src/lib.rs:397-404): Custom(0). This
+    // is a COMPLETELY DIFFERENT enum/path than `solana_system_interface::
+    // error::SystemError::MaxSeedLengthExceeded` (Custom(4)), which is
+    // never actually raised anywhere in the real system program (confirmed
+    // via grep) -- the old mapping aliased this live condition onto that
+    // dead variant's Custom code. Real vector: system/79249c6d...fix (358-
+    // byte seed).
+    const t = std.testing;
+    const base_pk = [_]u8{0x81} ** 32;
+    const new_owner = [_]u8{0x82} ** 32;
+    var seed_buf: [358]u8 = undefined;
+    @memset(&seed_buf, 'x');
+    const seed: []const u8 = &seed_buf;
+
+    // Account state is irrelevant here -- verifySeedAddress's seed-length
+    // guard is the very FIRST check in executeAssignWithSeed, fires before
+    // any account is even inspected.
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = base_pk, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    const data = try t.allocator.alloc(u8, 4 + 32 + 8 + seed.len + 32);
+    defer t.allocator.free(data);
+    std.mem.writeInt(u32, data[0..4], 10, .little); // AssignWithSeed
+    @memcpy(data[4..36], &base_pk);
+    std.mem.writeInt(u64, data[36..44], seed.len, .little);
+    @memcpy(data[44 .. 44 + seed.len], seed);
+    @memcpy(data[44 + seed.len ..][0..32], &new_owner);
+
+    try t.expectError(error.M9_System_AddressCreateMaxSeedLengthExceeded, execute(h.ctx, data));
+}
+
 test "M9 system: Allocate happy path GROWS a fresh (data_len=0) account" {
     const t = std.testing;
     // Canonical Agave allocate(): a FRESH (data.len==0), system-owned, signed
@@ -1360,6 +1537,93 @@ test "M9 system: Allocate REJECTS a non-empty account (AccountAlreadyInUse)" {
     std.mem.writeInt(u32, data[0..4], 8, .little);
     std.mem.writeInt(u64, data[4..12], 200, .little);
     try t.expectError(error.M9_System_AccountAlreadyInUse, execute(h.ctx, &data));
+}
+
+test "M9 system: Allocate on an already-in-use, NON-WRITABLE account still returns AccountAlreadyInUse (Custom(0)), not the removed fictional AccountNotWritable ordinal" {
+    // Conformance Lane C (2026-07-17): real Agave's allocate() (system_
+    // processor.rs:75-101) checks signer -> AccountAlreadyInUse ->
+    // InvalidAccountDataLength -> (LAST) writability, inside
+    // set_data_length. executeAllocate used to short-circuit on an upfront
+    // `!is_writable -> M9_System_AccountNotWritable` BEFORE the
+    // AccountAlreadyInUse check -- so a fixture that was BOTH non-writable
+    // AND already-in-use (this test's shape) got the wrong ordinal even
+    // though AccountAlreadyInUse should have fired first. 40 of the 45
+    // Allocate test-vectors fixtures in this bug class were exactly this
+    // combination (real vector family: system/d97805fa...fix and 39
+    // siblings). Regression lock: is_writable=false here MUST NOT change
+    // the result from the writable case.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 100, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var data: [4 + 8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 8, .little);
+    std.mem.writeInt(u64, data[4..12], 200, .little);
+    try t.expectError(error.M9_System_AccountAlreadyInUse, execute(h.ctx, &data));
+}
+
+test "M9 system: Allocate on a non-writable, NOT-already-in-use account within MAX space returns ReadonlyDataModified (the real Agave ordinal for 'not writable', not a fictional AccountNotWritable)" {
+    // Conformance Lane C (2026-07-17): the ONE case where "not writable" is
+    // genuinely the first-failing precondition (fresh, System-owned,
+    // space<=MAX) -- must land on set_data_length's real ordinal
+    // (ReadonlyDataModified, ordinal 15), not the removed
+    // M9_System_AccountNotWritable name (which had no real Agave ordinal
+    // at all). 9 of the 45 Allocate/AllocateWithSeed fixtures in this bug
+    // class were this exact shape.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{0});
+    defer h.popFrame();
+
+    var data: [4 + 8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 8, .little);
+    std.mem.writeInt(u64, data[4..12], 64, .little);
+    try t.expectError(error.M9_System_ReadonlyDataModified, execute(h.ctx, &data));
+}
+
+test "M9 system: AllocateWithSeed with a non-signer base returns MissingRequiredSignature even when the account is non-writable (signer check now runs BEFORE the writable/already-in-use checks)" {
+    // Conformance Lane C (2026-07-17): mirrors Address::create -> allocate()
+    // exactly -- allocate()'s own `address.is_signer(signers)` check
+    // (system_processor.rs:82-89) runs FIRST, before AccountAlreadyInUse/
+    // InvalidAccountDataLength/writability. executeAllocateWithSeed used to
+    // check `!a.is_writable` BEFORE the base-signer check, so a
+    // non-writable + non-signer-base fixture got AccountNotWritable
+    // (approximated to ReadonlyLamportChange by the harness) instead of
+    // MissingRequiredSignature. 6 of the 12 AllocateWithSeed fixtures in
+    // this bug class were exactly this shape (real vector family:
+    // system/e52a3cee...fix and 5 siblings).
+    const t = std.testing;
+    const base_pk = [_]u8{0x71} ** 32;
+    const new_owner = [_]u8{0x72} ** 32;
+    const seed = "vex-alloc-with-seed-nosig-test"; // <=32 bytes: must pass verifySeedAddress so the signer check is what fires
+    const derived_pk = deriveWithSeedNoMarker(&base_pk, seed, &new_owner);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = derived_pk, .lamports = 1, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = base_pk, .lamports = 0, .data_len = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false }, // base NOT a signer
+    });
+    defer h.deinit();
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    const data = try t.allocator.alloc(u8, 4 + 32 + 8 + seed.len + 8 + 32);
+    defer t.allocator.free(data);
+    std.mem.writeInt(u32, data[0..4], 9, .little); // AllocateWithSeed
+    @memcpy(data[4..36], &base_pk);
+    std.mem.writeInt(u64, data[36..44], seed.len, .little);
+    @memcpy(data[44 .. 44 + seed.len], seed);
+    std.mem.writeInt(u64, data[44 + seed.len ..][0..8], 64, .little); // space
+    @memcpy(data[44 + seed.len + 8 ..][0..32], &new_owner);
+
+    try t.expectError(error.M9_System_MissingRequiredSignature, execute(h.ctx, data));
+    try t.expectEqual(@as(usize, 0), h.ctx.tx.accounts[0].data.len); // unchanged
 }
 
 test "carrier #14: Allocate GROWS a fresh (data_len=0) prefunded PDA — was rejected (real vector @414706899)" {
