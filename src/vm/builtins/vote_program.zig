@@ -110,13 +110,33 @@
 //! Real Agave's dispatch layer validates that the specific ACCOUNT supplied
 //! at a sysvar-account-check position (e.g. Clock at index 1 for Authorize)
 //! really is the canonical sysvar account (`get_sysvar_with_account_check`).
-//! This file instead reads Clock/Rent/EpochSchedule directly from
-//! `ctx.sysvar_cache` without that positional identity check — the SAME
-//! simplification `stake_program.zig`'s existing `ctx.sysvar_cache.getRent()`
-//! call sites already make (this is not a new shortcut invented for Vote).
-//! A fixture that deliberately supplies a non-sysvar account at that
-//! position would see a different error class than real Agave; not
-//! independently measured against the corpus in this pass.
+//! This file reads Rent/EpochSchedule directly from `ctx.sysvar_cache`
+//! without that positional identity check — the SAME simplification
+//! `stake_program.zig`'s existing `ctx.sysvar_cache.getRent()` call sites
+//! already make (this is not a new shortcut invented for Vote), and
+//! `updateCommission`/`withdraw`/`initializeAccountV2` are correct to do
+//! this: real Agave's own `vote_processor.rs` reads their Clock/Rent
+//! straight from `sysvar_cache` too (no account-check variant used for
+//! those dispatch arms — verified directly, not assumed).
+//!
+//! Conformance cluster fix (garbage-tag-authorize-checkorder, 2026-07-18):
+//! the four Authorize* variants are DIFFERENT — real Agave calls
+//! `get_sysvar_with_account_check::clock` (`sysvar_cache.rs:287-306`) for
+//! all four (`vote_processor.rs`: Authorize:142-143, AuthorizeChecked:
+//! 321-322, AuthorizeWithSeed/AuthorizeCheckedWithSeed via
+//! `process_authorize_with_seed_instruction`:36), and — critically — this
+//! check runs BEFORE the vote account's own state is ever deserialized
+//! (`vote_state::authorize`'s `get_vote_state_handler_checked` call is
+//! reached only afterward). This file previously called the bare
+//! `getClock`/`ctx.sysvar_cache.getClock()` for Authorize too, with no
+//! positional check and AFTER `loadV4Checked` — so a fixture with both an
+//! adversarial/garbage vote-account tag AND a wrong account at the Clock
+//! position always surfaced `InvalidAccountData` (from the tag) and never
+//! reached the `InvalidArgument` (from the mismatched Clock account) real
+//! Agave returns. Fixed for all four Authorize* entrypoints below via
+//! `checkClockSysvarAccount`, called before any vote-state load, matching
+//! Agave's exact per-variant ordering (see each `pub fn authorize*`'s own
+//! doc comment for the citation of ITS specific order).
 
 const std = @import("std");
 const ic = @import("../invoke_ctx.zig");
@@ -193,6 +213,20 @@ pub const Error = error{
     M9_Vote_VariantPending_UpdateCommissionBps,
     M9_Vote_VariantPending_UpdateCommissionCollector,
     M9_Vote_VariantPending_DepositDelegatorRewards,
+    /// [agave] `solana-address-2.6.1/src/lib.rs:288-289` —
+    /// `Pubkey::create_with_seed`'s `seed.len() > MAX_SEED_LEN(32)` check,
+    /// cast through `vote_processor.rs:47-48`'s documented-incorrect
+    /// `AddressError as u64` -> `InstructionError::Custom` conversion.
+    /// Mirrors `system_program.zig`'s `M9_System_AddressCreateMaxSeedLengthExceeded`
+    /// (same underlying Agave quirk, re-derived independently here for Vote).
+    M9_Vote_AddressCreateMaxSeedLengthExceeded,
+    /// [agave] `solana-address-2.6.1/src/lib.rs:291-297` —
+    /// `Pubkey::create_with_seed`'s owner-ends-with-"ProgramDerivedAddress"
+    /// (`PDA_MARKER`) guard, same cast chain as above. Mirrors
+    /// `system_program.zig`'s `M9_System_InvalidProgramId` (there kept
+    /// under its historical misnomer; named accurately here since this is
+    /// new code, not an existing call site being left unrenamed).
+    M9_Vote_AddressCreateIllegalOwner,
 };
 
 // ── Account/signer helpers ──────────────────────────────────────────────────
@@ -237,11 +271,29 @@ fn verifyAuthorizedSigner(ctx: *InvokeContext, frame: *ic.InstructionFrame, set:
     if (!signerSetContains(ctx, frame, set, authorized)) return error.M9_Vote_MissingRequiredSignature;
 }
 
-/// [agave] `Pubkey::create_with_seed` — `SHA256(base || seed || owner)`, NO
-/// domain-separator suffix (unlike `find_program_address`'s PDA marker —
-/// see `system_program.zig`'s own carrier #12 doc comment for the sibling
-/// System-program bug this exact distinction caused there).
-fn createWithSeed(base: Pubkey32, seed: []const u8, owner: Pubkey32) Pubkey32 {
+/// [agave] `Pubkey::create_with_seed` (`solana-address-2.6.1/src/
+/// lib.rs:283-301`) — `SHA256(base || seed || owner)`, NO domain-separator
+/// suffix (unlike `find_program_address`'s PDA marker — see
+/// `system_program.zig`'s own carrier #12 doc comment for the sibling
+/// System-program bug this exact distinction caused there). Fallible: real
+/// `create_with_seed` rejects `seed.len() > MAX_SEED_LEN(32)`
+/// (`AddressError::MaxSeedLengthExceeded`, discriminant 0) and an `owner`
+/// ending in the 21-byte `PDA_MARKER` b"ProgramDerivedAddress"
+/// (`AddressError::IllegalOwner`, discriminant 2) — both then flow through
+/// `vote_processor.rs:47-48`'s `.map_err(|e| e as u64)?` (the same
+/// documented-incorrect cast `system_program.zig`'s `verifySeedAddress`
+/// cites) into `InstructionError::From<T: ToPrimitive>`
+/// (`solana-instruction-error-2.3.0/src/lib.rs:360-406`): neither
+/// discriminant (0 or 2) matches any `n << 32` builtin sentinel, so both
+/// fall to the `_` arm's `Custom(error as u32)` — Custom(0) and Custom(2)
+/// respectively. Byte-verified against fixture
+/// `c2ed95cf748e046d166acccfda6374be8da5bef8_3157971.fix` (AuthorizeWithSeed,
+/// `current_authority_derived_key_owner`'s trailing 21 bytes literally spell
+/// "ProgramDerivedAddress"; fixture expects result=Custom, custom_err=2).
+fn createWithSeed(base: Pubkey32, seed: []const u8, owner: Pubkey32) Error!Pubkey32 {
+    if (seed.len > 32) return error.M9_Vote_AddressCreateMaxSeedLengthExceeded;
+    if (std.mem.eql(u8, owner[11..32], "ProgramDerivedAddress")) return error.M9_Vote_AddressCreateIllegalOwner;
+
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(&base);
     h.update(seed);
@@ -249,6 +301,21 @@ fn createWithSeed(base: Pubkey32, seed: []const u8, owner: Pubkey32) Pubkey32 {
     var out: Pubkey32 = undefined;
     h.final(&out);
     return out;
+}
+
+/// [agave] `sysvar_cache.rs:287-297` `check_sysvar_account::<Clock>`,
+/// invoked (as `get_sysvar_with_account_check::clock`) by all four
+/// Authorize* dispatch arms in `vote_processor.rs` BEFORE the vote
+/// account's own state is deserialized — see this file's module-doc
+/// "Conformance cluster fix" note for the full citation chain. All four
+/// place Clock at instruction-account position 1. Returns
+/// `InstructionError::InvalidArgument` (via the existing, already-mapped
+/// `M9_Vote_InvalidArgument` name — suffix-matched by
+/// `native_error_map.zig`'s generic table) on a pubkey mismatch, matching
+/// `sysvar_cache.rs:294`'s bare `InvalidArgument` (no Custom wrapping).
+fn checkClockSysvarAccount(ctx: *InvokeContext, frame: *ic.InstructionFrame) Error!void {
+    const acct = try accountAt(ctx, frame, 1);
+    if (!std.mem.eql(u8, &acct.pubkey, &svc.SYSVAR_CLOCK_ID)) return error.M9_Vote_InvalidArgument;
 }
 
 // ── V4 load/store ────────────────────────────────────────────────────────
@@ -674,38 +741,48 @@ fn authorizeCore(
     try storeV4(vote, &state);
 }
 
+/// [agave] `vote_processor.rs:141-144` — `Authorize`'s ONLY precondition is
+/// the Clock account-check, run directly (no signer/account-count
+/// precondition ahead of it for this variant).
 pub fn authorize(ctx: *InvokeContext, frame: *ic.InstructionFrame, new_authority: Pubkey32, vote_authorize: VoteAuthorizeArg) Error!void {
+    try checkClockSysvarAccount(ctx, frame);
     const vote = try accountAt(ctx, frame, 0);
     try authorizeCore(ctx, frame, vote, .frame, new_authority, vote_authorize);
 }
 
-/// [agave] `vote_processor.rs`'s `process_authorize_with_seed_instruction`.
-/// If the base-authority account (index 2) is a signer, derive the
-/// effective signer key via `create_with_seed` and treat it as the SOLE
-/// signer for the nested `authorize()` core; otherwise pass an empty signer
-/// set (every downstream check then fails `MissingRequiredSignature`).
+/// [agave] `vote_processor.rs`'s `process_authorize_with_seed_instruction`
+/// (:21-61): Clock account-check (:36) FIRST, THEN the base-authority
+/// signer/derivation step (:38-50), THEN the nested `authorize()` core
+/// (state load). If the base-authority account (index 2) is a signer,
+/// derive the effective signer key via `create_with_seed` and treat it as
+/// the SOLE signer for the nested `authorize()` core; otherwise pass an
+/// empty signer set (every downstream check then fails
+/// `MissingRequiredSignature`).
 pub fn authorizeWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8, new_authority: Pubkey32) Error!void {
+    try checkClockSysvarAccount(ctx, frame);
     const vote = try accountAt(ctx, frame, 0);
     const base = try accountAt(ctx, frame, 2);
-    const derived: ?Pubkey32 = if (base.is_signer) createWithSeed(base.pubkey, seed, base_owner) else null;
+    const derived: ?Pubkey32 = if (base.is_signer) try createWithSeed(base.pubkey, seed, base_owner) else null;
     try authorizeCore(ctx, frame, vote, .{ .single = derived }, new_authority, authorization_type);
 }
 
-/// [agave] `vote_processor.rs` — account index 3 (new authority) must be a
-/// signer, checked BEFORE the with-seed derivation (position-level check,
-/// not the signers-SET check `authorize()`'s core uses).
+/// [agave] `vote_processor.rs:170-188` — account index 3 (new authority)
+/// must be a signer, checked BEFORE `process_authorize_with_seed_instruction`
+/// (which then does its own Clock-check-first ordering, above).
 pub fn authorizeCheckedWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8) Error!void {
     const new_authority_acct = try accountAt(ctx, frame, 3);
     if (!new_authority_acct.is_signer) return error.M9_Vote_MissingRequiredSignature;
     try authorizeWithSeed(ctx, frame, authorization_type, base_owner, seed, new_authority_acct.pubkey);
 }
 
-/// [agave] `vote_processor.rs` — account index 3 (new voter/withdrawer)
-/// must be a signer, checked first (position-level), THEN the full dedup
-/// frame signer set is passed into `authorize()`'s core.
+/// [agave] `vote_processor.rs:315-333` — account index 3 (new
+/// voter/withdrawer) must be a signer, checked first (position-level),
+/// THEN the Clock account-check (:321-322), THEN the full dedup frame
+/// signer set is passed into `authorize()`'s core (state load last).
 pub fn authorizeChecked(ctx: *InvokeContext, frame: *ic.InstructionFrame, vote_authorize: VoteAuthorizeArg) Error!void {
     const new_authority_acct = try accountAt(ctx, frame, 3);
     if (!new_authority_acct.is_signer) return error.M9_Vote_MissingRequiredSignature;
+    try checkClockSysvarAccount(ctx, frame);
     const vote = try accountAt(ctx, frame, 0);
     try authorizeCore(ctx, frame, vote, .frame, new_authority_acct.pubkey, vote_authorize);
 }
@@ -1224,13 +1301,14 @@ test "M9 vote: Authorize(voter) rotates authorized voter, purges stale entries" 
 
     var specs = [_]AccountSpec{
         .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false }, // [1] Clock sysvar -- checkClockSysvarAccount requires the real pubkey here
         .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true },
     };
     var h = try Harness.init(t.allocator, 10_000, &specs);
     defer h.deinit();
     @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
     defaultSysvars(&h); // clock.epoch=0, leader_schedule_epoch=0
-    try h.pushFrame(0, &.{ 0, 1 });
+    try h.pushFrame(0, &.{ 0, 1, 2 });
     defer h.popFrame();
 
     var data: [4 + 32 + 4]u8 = undefined;
@@ -1261,7 +1339,7 @@ test "M9 vote: AuthorizeWithSeed -- base must sign, else MissingRequiredSignatur
 
     var specs = [_]AccountSpec{
         .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
-        .{ .pubkey = [_]u8{0x00} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // account index 1 (unused positionally -- clock comes from the sysvar cache, see this file's disclosed approximation doc)
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false }, // [1] Clock sysvar -- checkClockSysvarAccount requires the real pubkey here
         .{ .pubkey = base, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // base NOT signed yet
     };
     var h = try Harness.init(t.allocator, 10_000, &specs);
@@ -1308,7 +1386,7 @@ test "M9 vote: AuthorizeChecked -- new-authority account must sign at its own po
 
     var specs = [_]AccountSpec{
         .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
-        .{ .pubkey = [_]u8{0x00} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // [1] clock position (unused positionally)
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false }, // [1] Clock sysvar -- checkClockSysvarAccount requires the real pubkey here
         .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // [2] withdrawer signs
         .{ .pubkey = new_voter, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false }, // [3] new authority -- NOT signed yet
     };
@@ -1329,4 +1407,92 @@ test "M9 vote: AuthorizeChecked -- new-authority account must sign at its own po
     try execute(h.ctx, &data);
     const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
     try t.expectEqualSlices(u8, &new_voter, &parsed.state.authorized_withdrawer);
+}
+
+// ── Conformance KATs: garbage-tag-authorize-checkorder cluster ──────────
+// (2026-07-18). Both reproduce the exact failure shape of real corpus
+// fixtures (bytes/conditions verified against the .fix files named below,
+// not invented) that were previously misclassified as `InvalidAccountData`
+// because this file loaded+tag-checked the vote account's state before
+// ever validating the Authorize family's own preconditions -- see this
+// file's module-doc "Conformance cluster fix" note + `checkClockSysvarAccount`/
+// `createWithSeed`'s doc comments for the full Agave citation chain.
+
+test "M9 vote KAT: AuthorizeChecked with a garbage vote-account tag AND a non-Clock account at position 1 -> InvalidArgument (Clock check fires BEFORE the tag ever gets decoded), not InvalidAccountData" {
+    // Reproduces vote/3328f6f70a564e20c4247af3c7c028b5a260b97b_3247128.fix:
+    // AuthorizeChecked, 33-byte vote-account data (far too small for any
+    // real V1/V3/V4 layout -- an adversarial/fuzzed tag), account position 1
+    // holds an unrelated pubkey instead of the real Clock sysvar. Expected
+    // result=InvalidArgument(2); pre-fix this file returned
+    // InvalidAccountData(4) because `authorizeCore` decoded the vote tag
+    // before any Clock-account check existed at all.
+    const t = std.testing;
+    var garbage_data = [_]u8{0xAB} ** 33; // 33 bytes: not a real tag, too short for any version
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = garbage_data.len, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = [_]u8{0xEE} ** 32, .lamports = 0, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = true }, // [1] NOT the Clock sysvar
+        .{ .pubkey = [_]u8{0x00} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = [_]u8{0x99} ** 32, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // [3] new authority signs
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &garbage_data);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2, 3 });
+    defer h.popFrame();
+
+    var data: [8]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 7, .little); // AuthorizeChecked
+    std.mem.writeInt(u32, data[4..8], 0, .little); // VoteAuthorize::Voter
+
+    try t.expectError(error.M9_Vote_InvalidArgument, execute(h.ctx, &data));
+}
+
+test "M9 vote KAT: AuthorizeWithSeed whose owner arg ends in the PDA marker -> Custom(2)/IllegalOwner (create_with_seed's own precondition), not InvalidAccountData" {
+    // Reproduces vote/c2ed95cf748e046d166acccfda6374be8da5bef8_3157971.fix:
+    // AuthorizeWithSeed, `current_authority_derived_key_owner`'s trailing 21
+    // bytes literally spell "ProgramDerivedAddress" -- real Agave's
+    // `Pubkey::create_with_seed` rejects this (IllegalOwner) before the vote
+    // account's own (also-garbage, in the real fixture) state is ever
+    // touched. Expected result=Custom, custom_err=2.
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    var data_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+    const base = [_]u8{0x88} ** 32;
+    var pda_marker_owner = [_]u8{0xCC} ** 32;
+    @memcpy(pda_marker_owner[11..32], "ProgramDerivedAddress");
+    const seed = "seed";
+    const new_authority = [_]u8{0x99} ** 32;
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 1, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = base, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // base signs
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data_buf);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var data: [4 + 4 + 32 + 8 + seed.len + 32]u8 = undefined;
+    var off: usize = 0;
+    std.mem.writeInt(u32, data[off..][0..4], 10, .little); // AuthorizeWithSeed
+    off += 4;
+    std.mem.writeInt(u32, data[off..][0..4], 1, .little); // VoteAuthorize::Withdrawer
+    off += 4;
+    @memcpy(data[off..][0..32], &pda_marker_owner);
+    off += 32;
+    std.mem.writeInt(u64, data[off..][0..8], seed.len, .little);
+    off += 8;
+    @memcpy(data[off..][0..seed.len], seed);
+    off += seed.len;
+    @memcpy(data[off..][0..32], &new_authority);
+    off += 32;
+
+    try t.expectError(error.M9_Vote_AddressCreateIllegalOwner, execute(h.ctx, &data));
 }
