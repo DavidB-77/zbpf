@@ -193,6 +193,16 @@ pub const Error = error{
     M9_Vote_TooSoonToReauthorize,
     M9_Vote_ActiveVoteAccountClose,
     M9_Vote_CommissionUpdateTooLate,
+    /// [agave] `vote_state/handler.rs:298-317` (`set_vote_account_state`) --
+    /// SIMD-0185: writing a state that no longer fits the account's current
+    /// data length requires a realloc to `VoteStateV4::size_of()` (3762
+    /// bytes) FIRST, and that realloc is gated on rent-exemption AT THE NEW
+    /// SIZE (`is_rent_exempt_at_data_length`, a read-only check against
+    /// current lamports -- runs regardless of the account's writable flag).
+    /// If the account isn't rent-exempt at 3762 bytes (or the resize itself
+    /// fails, e.g. not writable), real Agave never attempts the write at
+    /// all and returns `InstructionError::AccountNotRentExempt` directly.
+    M9_Vote_AccountNotRentExempt,
     /// Sysvar not populated in this fixture/harness run — same disclosed
     /// approximation `stake_program.zig`'s `M9_Stake_ClockUnavailable`
     /// already uses (mapped `.approximate` -> `unsupported_sysvar`, not a
@@ -464,7 +474,50 @@ fn setLamportsVote(a: *AccountView, new_lamports: u64) Error!void {
     a.lamports = new_lamports;
 }
 
-fn storeV4(a: *AccountView, state: *const vstate.VoteStateV4) Error!void {
+/// [agave] `vote_state/handler.rs:298-317` `set_vote_account_state` --
+/// SIMD-0185's realloc-before-write: if the account's CURRENT data length is
+/// smaller than `VoteStateV4::size_of()` (3762 bytes, `VOTE_ACCOUNT_DATA_LEN`
+/// below), grow it to exactly that size FIRST (existing bytes preserved,
+/// new tail zero-filled -- `Vec::resize(new_len, 0)` semantics, handler.rs
+/// delegates to `instruction_accounts.rs:197-207`'s `set_data_length`), and
+/// that growth is gated on TWO conditions matching real Agave's
+/// `!is_rent_exempt_at_data_length(...) || set_data_length(...).is_err()`
+/// exactly: (1) `is_rent_exempt_at_data_length` -- a READ-ONLY rent check
+/// against the account's CURRENT lamports at the NEW (3762-byte) size, which
+/// runs regardless of writability; (2) `set_data_length`'s own
+/// `can_data_be_resized` -> `can_data_be_changed` gate (writable + owned by
+/// this program, `instruction_accounts.rs:338-348`). Either failing means
+/// real Agave never attempts the write at all and returns
+/// `InstructionError::AccountNotRentExempt` directly -- "instead of storing
+/// a v1_14_11" (handler.rs's own comment), there is no graceful fallback.
+/// Conformance cluster fix (2026-07-18, ~9-fixture "misc-modern-tag-admin"
+/// bucket): Vexor never reallocated at all, just serialized into whatever
+/// buffer size the fixture handed it -- silently SUCCEEDING (mismatched
+/// `modified_accounts` shape, real Agave account grows to 3762 bytes ours
+/// doesn't) when rent-exempt-at-3762, and silently SUCCEEDING outright
+/// (should be `AccountNotRentExempt`) when not. Byte-verified against
+/// fixture `08076d044879c0e6d3198fe3106a7e06b0bd1c5a_3247128.fix` (Authorize,
+/// success both sides, expected account[0] grows 2561->3762 bytes, Vexor
+/// left it at 2561) and `caa521a3f7de3dcc283eed5a0475da99db9e7793_3247128.fix`
+/// (Authorize, account[0] lamports=2614 data_len=1967, nowhere near
+/// rent-exempt at 3762 bytes -- expected result=46 raw (`protoResult`
+/// ordinal 45 = `account_not_rent_exempt`, NOT ordinal 46's
+/// `invalid_account_owner` -- the raw fixture value is `ordinal+1`), Vexor
+/// returned 0/success).
+fn storeV4(ctx: *InvokeContext, a: *AccountView, state: *const vstate.VoteStateV4) Error!void {
+    if (a.data.len < VOTE_ACCOUNT_DATA_LEN) {
+        const rent = try getRent(ctx);
+        const rent_exempt_at_new_size = isRentExempt(rent, a.lamports, VOTE_ACCOUNT_DATA_LEN);
+        const can_resize = a.is_writable and std.mem.eql(u8, &a.owner, &VOTE_PROGRAM_ID);
+        if (!rent_exempt_at_new_size or !can_resize) {
+            return error.M9_Vote_AccountNotRentExempt;
+        }
+        const new_data = ctx.allocator.alloc(u8, VOTE_ACCOUNT_DATA_LEN) catch
+            return error.M9_Vote_AccountNotRentExempt;
+        @memset(new_data, 0);
+        @memcpy(new_data[0..a.data.len], a.data);
+        a.data = new_data;
+    }
     const d = try dataMut(a);
     _ = state.serialize(d) catch return error.M9_Vote_InvalidAccountData;
 }
@@ -738,7 +791,7 @@ fn authorizeCore(
             return error.M9_Vote_InvalidArgument; // gate active, real PoP verify not implemented this pass
         },
     }
-    try storeV4(vote, &state);
+    try storeV4(ctx, vote, &state);
 }
 
 /// [agave] `vote_processor.rs:141-144` — `Authorize`'s ONLY precondition is
@@ -805,7 +858,7 @@ pub fn updateValidatorIdentity(ctx: *InvokeContext, frame: *ic.InstructionFrame)
     if (!ctx.vote_custom_commission_collector_active) {
         state.block_revenue_collector = node_pubkey;
     }
-    try storeV4(vote, &state);
+    try storeV4(ctx, vote, &state);
 }
 
 // ── 3. UpdateCommission ─────────────────────────────────────────────────
@@ -847,7 +900,7 @@ pub fn updateCommission(ctx: *InvokeContext, frame: *ic.InstructionFrame, commis
     var state = try maybe_state;
     try verifyAuthorizedSigner(ctx, frame, .frame, state.authorized_withdrawer);
     state.inflation_rewards_commission_bps = @as(u16, commission) * 100;
-    try storeV4(vote, &state);
+    try storeV4(ctx, vote, &state);
 }
 
 // ── 4. Withdraw ──────────────────────────────────────────────────────────
@@ -930,7 +983,7 @@ pub fn initializeAccount(ctx: *InvokeContext, frame: *ic.InstructionFrame, node_
     state.tail.authorized_voters_len = 1;
     state.tail.authorized_voters[0] = .{ .epoch = clock.epoch, .pubkey = authorized_voter };
 
-    try storeV4(vote, &state);
+    try storeV4(ctx, vote, &state);
 }
 
 // ── Top-level dispatch ──────────────────────────────────────────────────
@@ -1532,4 +1585,87 @@ test "M9 vote KAT: AuthorizeWithSeed whose owner arg ends in the PDA marker -> C
     off += 32;
 
     try t.expectError(error.M9_Vote_AddressCreateIllegalOwner, execute(h.ctx, &data));
+}
+
+// vex-2026-07-18 ("misc-modern-tag-admin-divergences" cluster, ~9 corpus
+// fixtures): `storeV4`'s SIMD-0185 realloc-before-write. Both KATs below use
+// an ArenaAllocator (not `std.testing.allocator` directly) so the harness's
+// own fixed data_bufs bookkeeping doesn't double-free/leak-detect against
+// `storeV4`'s account-growth realloc -- exactly the "leak is fine, an arena
+// reclaims it in bulk" convention `main.zig`'s corpus runner already uses
+// for the identical reason (per-fixture arena, reset every iteration; see
+// that file's own module-doc comment).
+test "M9 vote KAT: Authorize on an under-sized-but-rent-exempt account grows it to VOTE_ACCOUNT_DATA_LEN (SIMD-0185), reproduces vote/08076d044879c0e6d3198fe3106a7e06b0bd1c5a_3247128.fix's accounts_mismatch shape" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    const full_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+    const undersized_len = 400; // < VOTE_ACCOUNT_DATA_LEN, comfortably holds the serialized prefix (well under 300 bytes for this minimal state)
+
+    // Enough lamports to be rent-exempt at the GROWN (3762-byte) size under
+    // this harness's `defaultSysvars` rent params: (3762+128)*3480*2.0 ==
+    // 27,074,400 minimum; use 10x headroom.
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 300_000_000, .data_len = undersized_len, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // current authorized_withdrawer signs
+    };
+    var h = try Harness.init(aa, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data[0..undersized_len], full_buf[0..undersized_len]);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    const new_authority = [_]u8{0x77} ** 32;
+    var data: [4 + 32 + 4]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little); // Authorize
+    @memcpy(data[4..36], &new_authority);
+    std.mem.writeInt(u32, data[36..40], 1, .little); // VoteAuthorize::Withdrawer (no Clock-epoch bookkeeping to fight through)
+
+    try execute(h.ctx, &data);
+    try t.expectEqual(@as(usize, VOTE_ACCOUNT_DATA_LEN), h.ctx.tx.accounts[0].data.len);
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    try t.expectEqualSlices(u8, &new_authority, &parsed.state.authorized_withdrawer);
+}
+
+test "M9 vote KAT: Authorize on an under-sized, NOT-rent-exempt-at-3762 account -> AccountNotRentExempt, not silent success (reproduces vote/caa521a3f7de3dcc283eed5a0475da99db9e7793_3247128.fix)" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+    const full_buf = initializedVoteData(node, withdrawer, voter, 0, 500);
+    const undersized_len = 400;
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 2_614, .data_len = undersized_len, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false }, // matches the byte-verified fixture's account[0] lamports exactly
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = withdrawer, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // current authorized_withdrawer signs
+    };
+    var h = try Harness.init(aa, 10_000, &specs);
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data[0..undersized_len], full_buf[0..undersized_len]);
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    const new_authority = [_]u8{0x77} ** 32;
+    var data: [4 + 32 + 4]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little); // Authorize
+    @memcpy(data[4..36], &new_authority);
+    std.mem.writeInt(u32, data[36..40], 1, .little); // VoteAuthorize::Withdrawer
+
+    try t.expectError(error.M9_Vote_AccountNotRentExempt, execute(h.ctx, &data));
+    // Real Agave never even reaches the write when the rent-exemption gate
+    // fails -- account must be untouched at its original (undersized) length.
+    try t.expectEqual(@as(usize, undersized_len), h.ctx.tx.accounts[0].data.len);
 }
