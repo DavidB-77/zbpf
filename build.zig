@@ -64,6 +64,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-builtins-bridge", .root = "src/test_builtins_bridge_kat.zig", .desc = "M3 gate: real builtins bridge — ComputeBudget CPI + System Transfer + vendored builtin KATs" },
         .{ .name = "test-builtins-parity", .root = "src/test_builtins_parity.zig", .desc = "M3 gate: cross-run parity — exact CU + byte-for-byte post-state vs the in-tree engine reference" },
         .{ .name = "test-precompiles", .root = "src/vm/precompiles.zig", .desc = "M2.3 gate (vexor-conformance): Ed25519/secp256k1/secp256r1 precompile dispatch, calling the real vex_crypto-identical verify functions" },
+        .{ .name = "test-memory", .root = "src/vm/memory.zig", .desc = "Lane F gate (2026-07-17): gapped Region.translate multi-frame-crossing access matches agave/FD canonical bounds, not an extra non-canonical frame-boundary check" },
     };
 
     inline for (targets) |t| {

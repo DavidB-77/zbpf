@@ -253,8 +253,25 @@ pub const Region = struct {
                 return AccessError.AccessViolation;
             const end: u64 = std.math.add(u64, host_off, len) catch
                 return AccessError.AccessViolation;
-            // The access must NOT cross the frame boundary into a gap.
-            if (off_in_stride + len > self.frame_size) return AccessError.AccessViolation;
+            // agave memory_region.rs:109-134 (`MemoryRegion::vm_to_host`) and
+            // FD fd_vm_private.h:442-489 (`fd_vm_mem_haddr`) do NOT reject an
+            // access whose length runs past the CURRENT frame into the
+            // following (unmapped-in-VM-space) gap and beyond, as long as the
+            // START address isn't itself inside a gap (`off_in_stride >=
+            // self.frame_size` above, agave's `is_in_gap`) and the compacted
+            // host offset + len stays within the region's total physical
+            // buffer (`end_offset <= self.len` in agave, `end > self.host.len`
+            // below — the host backing store is contiguous; VM-space gaps
+            // have no physical counterpart to violate). A prior version of
+            // this function added an extra `off_in_stride + len >
+            // self.frame_size` guard not present in either canonical source —
+            // that rejected legitimate multi-frame-spanning stack
+            // memcpy/memmove accesses Agave allows (proven via conformance
+            // fixture `memcpy/3c9531b308c098d5860d5344315da3f09c03d4f9_
+            // 1443524.fix`: dst=stack vaddr+0, n=5001 > STACK_FRAME_SIZE=4096,
+            // sbpf_version=0/vasa=false so gaps are active on both sides;
+            // Agave succeeds, the extra guard here made Vexor AccessViolate).
+            // Removed; the two canonical checks above are sufficient.
             if (end > self.host.len) return AccessError.AccessViolation;
             return self.host[host_off..end];
         } else {
@@ -655,3 +672,57 @@ pub const AlignedMemoryMap = struct {
         return region.translate(vm_addr, len, acc);
     }
 };
+
+// ── KAT: gapped-region multi-frame-crossing access (2026-07-17) ─────────────
+//
+// Regression guard for the removed non-canonical
+// `off_in_stride + len > self.frame_size` check in `Region.translate`'s
+// gapped branch. Reproduces the shape of conformance fixture
+// `memcpy/3c9531b308c098d5860d5344315da3f09c03d4f9_1443524.fix` (dst=stack
+// vaddr+0, n=5001 > STACK_FRAME_SIZE=4096, sbpf_version=0/vasa=false so gaps
+// are active): a write that starts inside a live frame and whose length
+// extends past that frame's boundary into the following (VM-address-only)
+// gap and beyond must SUCCEED as long as the compacted host offset + len
+// stays within the region's total physical backing buffer — agave
+// memory_region.rs:109-134 (`MemoryRegion::vm_to_host`) and FD
+// fd_vm_private.h:442-489 (`fd_vm_mem_haddr`) only reject when the START
+// address itself is inside a gap, or when the compacted end offset exceeds
+// the physical buffer length.
+test "gapped translate: access starting in a live frame may legally span past the frame boundary into the next frame's host bytes" {
+    const frame_size: u64 = 4096;
+    var host_buf: [4 * 4096]u8 = undefined; // 4 physical frames, no gap bytes on the host side
+    const region = Region.initGapped(MM_STACK_START, &host_buf, frame_size);
+
+    // Starts at the very beginning of frame 0; len (5001) runs past frame_size
+    // (4096) into what is a "gap" only in VM-address space. Must succeed —
+    // matches the conformance fixture above (Agave succeeds here).
+    const slice = try region.translate(MM_STACK_START, 5001, .store);
+    try std.testing.expectEqual(@as(usize, 5001), slice.len);
+    try std.testing.expectEqual(@intFromPtr(&host_buf[0]), @intFromPtr(slice.ptr));
+}
+
+test "gapped translate: start address inside a gap is still rejected" {
+    const frame_size: u64 = 4096;
+    var host_buf: [4 * 4096]u8 = undefined;
+    const region = Region.initGapped(MM_STACK_START, &host_buf, frame_size);
+
+    // vm_addr lands at frame_size (start of gap 0, guest stride 8192): must
+    // AccessViolate regardless of len — this branch is untouched by the fix.
+    try std.testing.expectError(
+        AccessError.AccessViolation,
+        region.translate(MM_STACK_START + frame_size, 1, .load),
+    );
+}
+
+test "gapped translate: access exceeding the total physical host buffer is still rejected" {
+    const frame_size: u64 = 4096;
+    var host_buf: [4 * 4096]u8 = undefined; // 16384 physical bytes
+    const region = Region.initGapped(MM_STACK_START, &host_buf, frame_size);
+
+    // Starts at frame 0 (host offset 0); len exceeds the entire physical
+    // buffer — must still AccessViolate (agave's `end_offset <= self.len`).
+    try std.testing.expectError(
+        AccessError.AccessViolation,
+        region.translate(MM_STACK_START, host_buf.len + 1, .store),
+    );
+}
