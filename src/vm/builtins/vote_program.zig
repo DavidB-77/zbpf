@@ -264,25 +264,41 @@ fn createWithSeed(base: Pubkey32, seed: []const u8, owner: Pubkey32) Pubkey32 {
 // fixture survey caught -- see `LoadResult`'s own doc comment for the
 // fixture-cluster signature this fixed).
 
-fn isAllZero(data: []const u8) bool {
-    for (data) |b| {
-        if (b != 0) return false;
-    }
-    return true;
-}
-
 /// `.invalid` = genuine decode failure (Agave: `InvalidAccountData`).
 /// `.uninitialized` = successfully decoded, `is_uninitialized()==true`
 /// (Agave: `UninitializedAccount`).
 /// `.initialized` = successfully decoded, populated (auto-migrated to V4
-/// if the on-disk tag was V3, matching `try_convert_to_vote_state_v4`).
+/// if the on-disk tag was legacy/V3, matching `try_convert_to_vote_state_v4`).
 const LoadResult = union(enum) {
     invalid,
     uninitialized,
     initialized: vstate.VoteStateV4,
 };
 
-fn loadRaw(data: []const u8, vote_pubkey: Pubkey32) LoadResult {
+/// TWO structurally different deserializers both read a `VoteStateVersions`-
+/// tagged buffer in real Agave, and they disagree SPECIFICALLY on tag 0:
+///   • `.cursor_unsupported` -- the hand-rolled cursor parser
+///     `VoteStateVersions::deserialize` (`vote_state_versions.rs`), reached
+///     ONLY via `get_vote_state_handler_checked` (`authorize`,
+///     `update_validator_identity`, `update_commission`, `withdraw`, ...).
+///     Tag 0 is a deliberately-unsupported reserved value here: always
+///     `Err(InstructionError::InvalidAccountData)`, regardless of content.
+///   • `.generic_enum` -- plain `#[derive(Deserialize)]` bincode via
+///     `BorrowedInstructionAccount::get_state::<VoteStateVersions>()`
+///     (`transaction-context/src/instruction_accounts.rs:253`, `bincode::
+///     deserialize(data)`), reached by `initialize_account`
+///     (`vote_state/mod.rs:1191-1208`). `VoteStateVersions`'s tag-0 variant
+///     is `Uninitialized` -- a unit variant with NO payload -- so bincode's
+///     ordinary enum-discriminant decoding ALWAYS succeeds for tag 0 (no
+///     further bytes are read or validated) and yields
+///     `is_uninitialized() == true` unconditionally. Tags 1/2/3 decode
+///     identically under both paths (the struct's own `#[derive(
+///     Deserialize)]` is field-for-field the same layout the cursor parser
+///     hand-implements), so only the tag-0 arm below actually branches on
+///     this.
+const Tag0Semantics = enum { cursor_unsupported, generic_enum };
+
+fn loadRawWithTag0(data: []const u8, vote_pubkey: Pubkey32, tag0: Tag0Semantics) LoadResult {
     const tag = vstate.versionTag(data) catch return .invalid;
     switch (tag) {
         vstate.VERSION_TAG_V4 => {
@@ -295,26 +311,51 @@ fn loadRaw(data: []const u8, vote_pubkey: Pubkey32) LoadResult {
             if (p.state.tail.authorized_voters_len == 0) return .uninitialized;
             return .{ .initialized = vstate.migrateV3ToV4(&p.state, vote_pubkey) };
         },
-        vstate.VERSION_TAG_V0_23_5, vstate.VERSION_TAG_V1_14_11 => {
-            // These two legacy formats are not implemented by this codec
-            // (see `vote_state.zig`'s module doc -- only V3/V4 are ported).
-            // Real Agave's `VoteStateVersions` CAN successfully decode a
-            // well-formed legacy account, but the single most common
-            // real-world instance of "tag happens to be 0" is a freshly
-            // System-created, NEVER-WRITTEN account -- an all-zero data
-            // buffer, which genuinely does deserialize successfully under
-            // Agave's own decoder into an empty V0_23_5 struct
-            // (`is_uninitialized()==true`). That one case is approximated
-            // correctly here; any OTHER V0/V1-tagged data (nonzero, not a
-            // real legacy layout this codec understands) is closer to a
-            // decode failure than a well-formed legacy account in this
-            // fuzzed corpus, so it maps to `.invalid`, not silently assumed
-            // uninitialized.
-            if (isAllZero(data)) return .uninitialized;
-            return .invalid;
+        vstate.VERSION_TAG_V1_14_11 => {
+            // [agave] `VoteStateVersions::deserialize`'s tag-1 arm actually
+            // decodes the legacy struct (`deserialize_vote_state_into_v1_14_11`),
+            // then follows the SAME 3-way outcome as V3/V4: decode failure ->
+            // `InvalidAccountData`, decoded-but-empty (`authorized_voters`
+            // empty) -> `UninitializedAccount`, decoded-and-populated ->
+            // migrate to V4 (`handler.rs::try_convert_to_vote_state_v4`'s
+            // `V1_14_11` arm). See `vote_state.zig`'s `VoteState1_14_11`.
+            // Identical under both `Tag0Semantics` (this arm is tag 1, not
+            // tag 0; the struct's plain-serde-derive and cursor-hand-rolled
+            // decodes agree field-for-field on well-formed data).
+            const p = vstate.VoteState1_14_11.parse(data) catch return .invalid;
+            if (p.state.tail.authorized_voters_len == 0) return .uninitialized;
+            return .{ .initialized = vstate.migrateV1_14_11ToV4(&p.state, vote_pubkey) };
+        },
+        vstate.VERSION_TAG_V0_23_5 => return switch (tag0) {
+            // [agave] `solana-vote-interface` PINNED at `6.0.2`
+            // (`agave-4.2.0-beta.1-src/Cargo.lock`) -- NOT the older `4.0.4`
+            // crate line this file's V3/V4 work originally cited. In the
+            // pinned line, `VoteState0_23_5` was removed from the
+            // `VoteStateVersions` enum entirely (see `vote_state.zig`'s
+            // module doc for the full citation) and replaced by a bare
+            // `Uninitialized` unit variant at discriminant 0. See
+            // `Tag0Semantics`'s own doc comment for why the two real-Agave
+            // deserializers disagree here.
+            .cursor_unsupported => LoadResult.invalid,
+            .generic_enum => LoadResult.uninitialized,
         },
         else => return .invalid,
     }
+}
+
+/// The `get_vote_state_handler_checked`-equivalent load (authorize/withdraw/
+/// update_commission/update_validator_identity's shared decode path) --
+/// tag 0 is `.invalid`. See `Tag0Semantics`.
+fn loadRaw(data: []const u8, vote_pubkey: Pubkey32) LoadResult {
+    return loadRawWithTag0(data, vote_pubkey, .cursor_unsupported);
+}
+
+/// The `get_state::<VoteStateVersions>()`-equivalent load
+/// (`initialize_account`'s already-initialized check) -- tag 0 is
+/// `.uninitialized`, matching plain bincode's unit-variant decode. See
+/// `Tag0Semantics`.
+fn loadRawGenericEnum(data: []const u8, vote_pubkey: Pubkey32) LoadResult {
+    return loadRawWithTag0(data, vote_pubkey, .generic_enum);
 }
 
 /// Convenience boolean wrapper (used by `initializeAccount`'s post-`storeV4`
@@ -786,7 +827,13 @@ pub fn initializeAccount(ctx: *InvokeContext, frame: *ic.InstructionFrame, node_
     // [agave] `check_vote_account_length` then `get_state::<VoteStateVersions>()?`
     // -- a decode failure propagates as InvalidAccountData directly; only a
     // SUCCESSFULLY-decoded, non-empty state reaches AccountAlreadyInitialized.
-    switch (loadRaw(vote.data, vote.pubkey)) {
+    // `get_state` is PLAIN bincode (`Tag0Semantics.generic_enum`), NOT the
+    // hand-rolled cursor parser `loadRaw`/`loadV4Checked` use elsewhere in
+    // this file -- a genuinely fresh, all-zero (tag 0) System-created
+    // account decodes successfully to the `Uninitialized` unit variant here,
+    // it is NOT `InvalidAccountData` (that divergence is real Agave's own,
+    // not an approximation -- see `Tag0Semantics`'s doc comment).
+    switch (loadRawGenericEnum(vote.data, vote.pubkey)) {
         .invalid => return error.M9_Vote_InvalidAccountData,
         .uninitialized => {},
         .initialized => return error.M9_Vote_AccountAlreadyInitialized,
