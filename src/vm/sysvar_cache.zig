@@ -417,35 +417,97 @@ pub const SysvarCache = struct {
     // copied into the cache so the bank may free its own storage afterwards.
     // ──────────────────────────────────────────────────────────────────────
 
+    /// [agave] `SysvarCache::fill_missing_entries`
+    /// (program-runtime/src/sysvar_cache.rs:194-266, pinned agave-4.2.0-
+    /// beta.1): each of the 8 sysvars is populated behind its OWN
+    /// `if self.X.is_none() { get_account_data(&X::id(), |data| if
+    /// bincode::deserialize::<X>(data).is_ok() { self.X = ... }) }` block —
+    /// a malformed/undersized account for ONE sysvar is silently swallowed
+    /// (the `is_ok()`/`if let Ok` guard) and has ZERO effect on any OTHER
+    /// sysvar's slot; every block is independent all the way down.
+    ///
+    /// Conformance cluster fix (2026-07-18,
+    /// "vote-sysvar-unavailable-approximate-mapping", vote/0a02b367...
+    /// 3157971.fix + vote/374aaa83...3157971.fix): the previous shape here
+    /// used `try` on every raw-byte `populateOne` call AND on every decode
+    /// (`catch return error.InvalidLayout` / bare `try`), so a SINGLE
+    /// malformed sysvar anywhere in the bank's account list (in the KAT
+    /// fixtures: an adversarial account at the SysvarEpochRewards address
+    /// whose data was fuzzer-truncated to 24 bytes, far short of the real
+    /// 81-byte `EPOCH_REWARDS_SIZE`) aborted the ENTIRE function via Zig's
+    /// error-propagation BEFORE the "Decode views" section ever ran —
+    /// silently leaving `clock_view`/`rent_view`/`epoch_schedule_view` unset
+    /// even though their raw bytes had ALREADY been fetched successfully
+    /// earlier in the same call and would have decoded fine. Every caller
+    /// wraps the whole call in `catch {}` (`native_instr.zig`,
+    /// `syscall_harness.zig`), so this cross-contamination was silent:
+    /// `getClock()`/`getRent()`/`getEpochSchedule()` returned
+    /// `error.SysvarNotPopulated` (-> Vote's `M9_Vote_ClockUnavailable` /
+    /// `RentUnavailable` / `EpochScheduleUnavailable`, mapped `.approximate`
+    /// -> `unsupported_sysvar`) instead of ever reaching the vote
+    /// program's real `InvalidAccountData` outcome on the (correctly)
+    /// undecodable vote-state buffer. Fixed by making every raw-fetch AND
+    /// every decode independent per-sysvar (`catch {}`/`catch null`, no
+    /// shared early return) — exactly mirroring the per-`if` isolation
+    /// above. `OutOfMemory` (a real allocator failure, not "this sysvar's
+    /// bytes don't parse") still propagates from the two allocating decodes
+    /// (`decodeSlotHashes`/`decodeStakeHistory`) and from `populateOne`'s
+    /// `dupe` — only `error.InvalidLayout` is caught and downgraded to
+    /// "leave this one sysvar unpopulated".
     pub fn populateFromBank(self: *SysvarCache, bank: anytype) SysvarError!void {
-        try self.populateOne(bank, "getClockBytes", &self.clock_bytes, CLOCK_SIZE);
-        try self.populateOne(bank, "getRentBytes", &self.rent_bytes, RENT_SIZE);
-        try self.populateOne(bank, "getEpochScheduleBytes", &self.epoch_schedule_bytes, EPOCH_SCHEDULE_SIZE);
-        try self.populateOne(bank, "getSlotHashesBytes", &self.slot_hashes_bytes, null);
-        try self.populateOne(bank, "getSlotHistoryBytes", &self.slot_history_bytes, null);
-        try self.populateOne(bank, "getStakeHistoryBytes", &self.stake_history_bytes, null);
-        try self.populateOne(bank, "getEpochRewardsBytes", &self.epoch_rewards_bytes, EPOCH_REWARDS_SIZE);
-        try self.populateOne(bank, "getLastRestartSlotBytes", &self.last_restart_slot_bytes, LAST_RESTART_SLOT_SIZE);
+        try self.populateOneTolerant(bank, "getClockBytes", &self.clock_bytes, CLOCK_SIZE);
+        try self.populateOneTolerant(bank, "getRentBytes", &self.rent_bytes, RENT_SIZE);
+        try self.populateOneTolerant(bank, "getEpochScheduleBytes", &self.epoch_schedule_bytes, EPOCH_SCHEDULE_SIZE);
+        try self.populateOneTolerant(bank, "getSlotHashesBytes", &self.slot_hashes_bytes, null);
+        try self.populateOneTolerant(bank, "getSlotHistoryBytes", &self.slot_history_bytes, null);
+        try self.populateOneTolerant(bank, "getStakeHistoryBytes", &self.stake_history_bytes, null);
+        try self.populateOneTolerant(bank, "getEpochRewardsBytes", &self.epoch_rewards_bytes, EPOCH_REWARDS_SIZE);
+        try self.populateOneTolerant(bank, "getLastRestartSlotBytes", &self.last_restart_slot_bytes, LAST_RESTART_SLOT_SIZE);
 
-        // Decode views.
-        if (self.clock_bytes) |b| self.clock_view = decodeClock(b) catch return error.InvalidLayout;
-        if (self.rent_bytes) |b| self.rent_view = decodeRent(b) catch return error.InvalidLayout;
-        if (self.epoch_schedule_bytes) |b| self.epoch_schedule_view = EpochSchedule.fromBytes(b) catch return error.InvalidLayout;
-        if (self.epoch_rewards_bytes) |b| self.epoch_rewards_view = decodeEpochRewards(b) catch return error.InvalidLayout;
-        if (self.last_restart_slot_bytes) |b| self.last_restart_slot_view = decodeLastRestartSlot(b) catch return error.InvalidLayout;
+        // Decode views — each independent, matching fill_missing_entries'
+        // per-sysvar `is_ok()` guard: a decode failure for one sysvar's
+        // bytes must never affect another sysvar's view.
+        if (self.clock_bytes) |b| self.clock_view = decodeClock(b) catch null;
+        if (self.rent_bytes) |b| self.rent_view = decodeRent(b) catch null;
+        if (self.epoch_schedule_bytes) |b| self.epoch_schedule_view = EpochSchedule.fromBytes(b) catch null;
+        if (self.epoch_rewards_bytes) |b| self.epoch_rewards_view = decodeEpochRewards(b) catch null;
+        if (self.last_restart_slot_bytes) |b| self.last_restart_slot_view = decodeLastRestartSlot(b) catch null;
         if (self.slot_hashes_bytes) |b| {
-            const ents = try decodeSlotHashes(self.allocator, b);
-            self.slot_hashes_entries = ents;
+            if (decodeSlotHashes(self.allocator, b)) |ents| {
+                self.slot_hashes_entries = ents;
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+            }
         }
         if (self.slot_history_bytes) |b| {
-            const sh = try decodeSlotHistory(b);
-            self.slot_history_bits = sh.bits;
-            self.slot_history_next = sh.next_slot;
+            if (decodeSlotHistory(b)) |sh| {
+                self.slot_history_bits = sh.bits;
+                self.slot_history_next = sh.next_slot;
+            } else |_| {}
         }
         if (self.stake_history_bytes) |b| {
-            const ents = try decodeStakeHistory(self.allocator, b);
-            self.stake_history_entries = ents;
+            if (decodeStakeHistory(self.allocator, b)) |ents| {
+                self.stake_history_entries = ents;
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+            }
         }
+    }
+
+    /// Per-sysvar raw-byte fetch: an `error.InvalidLayout` here (wrong-size
+    /// account data for THIS sysvar) is caught and downgraded to "leave
+    /// this one slot unpopulated" — see `populateFromBank`'s doc comment.
+    /// `error.OutOfMemory` from the `dupe` below still propagates.
+    fn populateOneTolerant(
+        self: *SysvarCache,
+        bank: anytype,
+        comptime method: []const u8,
+        slot: *?[]u8,
+        comptime expected_size: ?usize,
+    ) SysvarError!void {
+        self.populateOne(bank, method, slot, expected_size) catch |err| {
+            if (err == error.OutOfMemory) return err;
+        };
     }
 
     fn populateOne(
@@ -663,4 +725,86 @@ test "EpochSchedule.fromBytes -- warmup byte sits at offset 16 (bincode declarat
     // Round-trip: toBytes() must reproduce the exact same wire bytes.
     const back = es.toBytes();
     try std.testing.expectEqualSlices(u8, &raw, &back);
+}
+
+// vex-2026-07-18 (vote-sysvar-unavailable-approximate-mapping cluster):
+// `populateFromBank` used to run all 8 raw-byte `populateOne` calls AND all
+// 8 view-decodes behind a single function-wide `try`/early-return chain.
+// Real Agave's equivalent (`SysvarCache::fill_missing_entries`,
+// program-runtime/src/sysvar_cache.rs:194-266, pinned agave-4.2.0-beta.1)
+// populates every sysvar behind its OWN independent `if self.X.is_none()`
+// block -- a malformed account for ONE sysvar can never affect another's
+// slot. Before the fix, an EpochRewards account shorter than the real
+// 81-byte layout (legal on a real bank only when EpochRewards is absent
+// entirely -- getEpochRewardsBytes returns null then, never a short buffer;
+// this shape is a fuzzer-only adversarial account, byte-verified from
+// firedancer-io/test-vectors vote/0a02b3676a3cd383228963eb8e4f4d4defebef70_
+// 3157971.fix's own accounts[0]) aborted the whole function BEFORE the
+// "Decode views" section ran at all, so `clock_view`/`rent_view`/
+// `epoch_schedule_view` were silently left `null` even though their raw
+// bytes (below, lifted verbatim from that same fixture's accounts[1,2,4])
+// had already been fetched successfully earlier in the very same call.
+// `vote_program.zig`'s `getClock`/`getRent`/`getEpochSchedule` then surfaced
+// `M9_Vote_*Unavailable` (native_error_map.zig's `.approximate` ->
+// `unsupported_sysvar`, result=49) instead of ever reaching
+// `UpdateCommission`'s real `InvalidAccountData` outcome (result=4) on the
+// (correctly) undecodable vote-state buffer -- the exact divergence that
+// fixture and its sibling vote/374aaa8370f902c8d873bfde3bf9094533f93a7b_
+// 3157971.fix hit. This KAT reproduces the cache-level root cause directly:
+// a malformed/undersized EpochRewards account must never suppress an
+// already-fetched Clock/Rent/EpochSchedule view.
+const KatBank = struct {
+    clock: []const u8,
+    rent: []const u8,
+    epoch_schedule: []const u8,
+    epoch_rewards: []const u8,
+
+    pub fn getClockBytes(self: *const KatBank) ?[]const u8 {
+        return self.clock;
+    }
+    pub fn getRentBytes(self: *const KatBank) ?[]const u8 {
+        return self.rent;
+    }
+    pub fn getEpochScheduleBytes(self: *const KatBank) ?[]const u8 {
+        return self.epoch_schedule;
+    }
+    pub fn getEpochRewardsBytes(self: *const KatBank) ?[]const u8 {
+        return self.epoch_rewards;
+    }
+};
+
+test "populateFromBank KAT: undersized EpochRewards account (vote/0a02b367.../374aaa83..._3157971.fix accounts[0]) must not blank Clock/Rent/EpochSchedule views" {
+    const t = std.testing;
+    var cache = SysvarCache.init(t.allocator);
+    defer cache.deinit();
+
+    const bank = KatBank{
+        // accounts[0]: SysvarEpochRewards address, 24 bytes -- fuzzer-
+        // truncated far below EPOCH_REWARDS_SIZE (81). Real bank behavior
+        // for "no active rewards distribution" is `null` (absent), never a
+        // present-but-undersized buffer -- this is the adversarial shape.
+        .epoch_rewards = &[_]u8{ 0xcb, 0xd1, 0xd6, 0xaf, 0x96, 0xe1, 0x36, 0xe3, 0x6e, 0xfb, 0x15, 0x11, 0x25, 0xd4, 0x51, 0x1a, 0x8f, 0x1d, 0xec, 0xd0, 0xc0, 0x35, 0x73, 0xfd },
+        // accounts[1]: SysvarEpochSchedule address, 33 bytes -- genuine
+        // wire-sized bytes (whatever their decoded values happen to be).
+        .epoch_schedule = &[_]u8{ 0x8a, 0x94, 0xc6, 0x4e, 0x63, 0x0f, 0x2b, 0x54, 0xbf, 0xc8, 0xbb, 0x23, 0x7d, 0x56, 0x72, 0x1e, 0x01, 0x0c, 0xcb, 0x80, 0xe5, 0xd7, 0x25, 0xe4, 0xed, 0x59, 0xb3, 0xd5, 0x4f, 0x09, 0x97, 0x86, 0x8e },
+        // accounts[2]: SysvarClock address, 40 bytes.
+        .clock = &[_]u8{ 0x0a, 0xd2, 0xab, 0x16, 0x00, 0x00, 0x00, 0x00, 0xd4, 0x96, 0x8d, 0xcd, 0x49, 0x72, 0x61, 0xf9, 0x95, 0xc5, 0xac, 0x0b, 0x76, 0x2b, 0xf5, 0x40, 0x43, 0x43, 0x12, 0xde, 0x85, 0x00, 0x7d, 0x7d, 0x64, 0x41, 0x39, 0xad, 0x64, 0x0a, 0x07, 0x03 },
+        // accounts[4]: SysvarRent address, 17 bytes.
+        .rent = &[_]u8{ 0x98, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x32 },
+    };
+
+    try cache.populateFromBank(&bank);
+
+    // The real bug: before the fix these three all returned
+    // error.SysvarNotPopulated because the EpochRewards populateOne failure
+    // (bytes.len=24 < EPOCH_REWARDS_SIZE=81) aborted populateFromBank before
+    // the decode-views section ever ran.
+    _ = try cache.getClock();
+    _ = try cache.getRent();
+    _ = try cache.getEpochSchedule();
+
+    // The genuinely-malformed sysvar itself must still correctly report
+    // absent -- this fix does not paper over real EpochRewards corruption,
+    // it only stops it from cross-contaminating unrelated sysvars.
+    try t.expectError(error.SysvarNotPopulated, cache.getEpochRewards());
 }
