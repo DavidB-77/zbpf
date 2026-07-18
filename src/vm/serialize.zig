@@ -214,6 +214,28 @@ pub const SerializeConfig = struct {
     /// SIMD-0449. Off → input region ends at program_id. On → an array of
     /// per-account `vm_data_addr` u64s is appended (BPF_ALIGN_OF_U128 padded).
     direct_account_pointers: bool = false,
+    /// Conformance-only (2026-07-18, BLS Lane D): true when the CURRENTLY
+    /// EXECUTING program's owner is `bpf_loader_deprecated` (`BPFLoader1111
+    /// 111111111111111111111111111`), matching Agave's own dispatch gate
+    /// (agave-4.2.0-beta.1-src/program-runtime/src/serialization.rs:241-242
+    /// `is_loader_deprecated = instruction_context.get_program_owner()? ==
+    /// bpf_loader_deprecated::id()`, consumed at :264 to pick
+    /// `serialize_parameters_for_abiv0` over `..._for_abiv1`). ABIv0 is a
+    /// DIFFERENT wire format, not a variation of ABIv1: no 4-byte header
+    /// pad, no per-account MAX_PERMITTED_DATA_INCREASE realloc slack, no
+    /// BPF_ALIGN_OF_U128 trailing align pad, different field order (key
+    /// before lamports/dlen/data, owner+executable AFTER data), and a
+    /// duplicate slot is 1 byte (not 8) -- serialization.rs:318-409
+    /// `serialize_parameters_for_abiv0`. Only the flat (non-vasa) shape is
+    /// implemented; `is_loader_v1 && virtual_address_space_adjustments` ->
+    /// `NotImplemented` (no fixture in the conformance corpus currently
+    /// exercises that combination, and ABIv0 predates SIMD-0460 in practice).
+    /// Vexor's OWN sBPF executor (src/vex_bpf/sbpf_executor.zig) still only
+    /// services aligned loaders in production -- this flag exists for this
+    /// standalone conformance harness's byte-parity scoring, not the hot
+    /// path; defaults `false` (ABIv1), so every existing call site is
+    /// byte-identical unless it opts in.
+    is_loader_v1: bool = false,
 };
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -299,8 +321,21 @@ fn precomputeSize(
 
     // 2) per-account contribution
     for (accounts, 0..) |acct, i| {
-        size += 1; // dup marker / position byte
         const dup = findDuplicate(accounts, i);
+        if (cfg.is_loader_v1) {
+            // ABIv0 (serialization.rs:334-353): a duplicate slot is JUST the
+            // 1-byte position marker -- no 7-byte pad (ABIv1-only quirk).
+            size += 1;
+            if (dup != null) continue;
+            // Non-dup ABIv0 metadata: marker/signer/writable(3) + key(32) +
+            // lamports(8) + dlen(8) + owner(32) + executable(1) +
+            // rent_epoch(8) = 92, NO 4-byte pad, NO realloc slack, NO
+            // trailing align pad (legacy unaligned wire format).
+            size += 1 + 1 + 32 + 8 + 8 + 32 + 1 + 8;
+            size += acct.data.len;
+            continue;
+        }
+        size += 1; // dup marker / position byte
         if (dup != null) {
             size += 7; // pad to 64-bit alignment of the next slot
             continue;
@@ -339,7 +374,12 @@ fn precomputeSize(
     //    `!vasa` guard would under-allocate under vasa → the `inner.off ==
     //    total_size` assert aborts OR the vasa trailing region truncates the
     //    trailer. Align on buffer length, never on vaddr_off.
-    if (cfg.direct_account_pointers) {
+    // SIMD-0449 is "only available on ABIv1" (agave-4.2.0-beta.1-src/
+    // program-runtime/src/serialization.rs:281-282 comment on the abiv1
+    // dispatch arm); `serialize_parameters_for_abiv0` never receives or
+    // consumes `direct_account_pointers_in_program_input` at all, so an
+    // ABIv0 call ignores this cfg bit rather than appending the trailer.
+    if (cfg.direct_account_pointers and !cfg.is_loader_v1) {
         size += alignPadForLen(size) + accounts.len * 8;
     }
     return size;
@@ -414,6 +454,12 @@ pub fn serializeParametersAligned(
     if (cfg.account_data_direct_mapping and !cfg.virtual_address_space_adjustments) {
         return SerializeError.NotImplemented;
     }
+    // ABIv0 (is_loader_v1) + vasa/dm has no fixture in the current corpus and
+    // is not spec'd out here (see `SerializeConfig.is_loader_v1` doc) -- only
+    // the flat legacy-unaligned shape is implemented.
+    if (cfg.is_loader_v1 and (cfg.virtual_address_space_adjustments or cfg.account_data_direct_mapping)) {
+        return SerializeError.NotImplemented;
+    }
     if (accounts.len > 255) return SerializeError.TooManyAccounts;
 
     // 1. Pre-allocate the buffer so writes never reallocate. The capacity must
@@ -440,6 +486,70 @@ pub fn serializeParametersAligned(
     // 3. per-account slot
     for (accounts, 0..) |acct, i| {
         const dup_of = findDuplicate(accounts, i);
+
+        if (cfg.is_loader_v1) {
+            // ABIv0 (serialization.rs:318-409 `serialize_parameters_for_
+            // abiv0`) -- a completely different wire shape from ABIv1, not
+            // a variant of it: duplicate slot is 1 byte (no 7-byte pad);
+            // non-dup field order is marker/signer/writable, KEY, LAMPORTS,
+            // DLEN, DATA, OWNER, EXECUTABLE, RENT_EPOCH (owner/executable
+            // move AFTER data; no 4-byte header pad); no realloc slack, no
+            // BPF_ALIGN_OF_U128 trailing pad (legacy unaligned format).
+            if (dup_of) |pos| {
+                _ = inner.writeInt(u8, pos);
+                vaddr_off += 1;
+                layouts[i] = layouts[pos];
+                layouts[i].is_duplicate = true;
+                continue;
+            }
+            _ = inner.writeInt(u8, NON_DUP_MARKER);
+            _ = inner.writeInt(u8, @intFromBool(acct.is_signer));
+            _ = inner.writeInt(u8, @intFromBool(acct.is_writable));
+            vaddr_off += 3; // marker + signer + writable, NO 4-byte pad
+
+            const vm_key_addr: u64 = INPUT_START + vaddr_off;
+            _ = inner.writeAll(&acct.pubkey);
+            vaddr_off += 32;
+
+            const host_lam_off = inner.off;
+            const vm_lam_addr: u64 = INPUT_START + vaddr_off;
+            _ = inner.writeInt(u64, acct.lamports);
+            vaddr_off += 8;
+
+            _ = inner.writeInt(u64, @as(u64, @intCast(acct.data.len)));
+            vaddr_off += 8; // dlen u64
+
+            const host_data_off = inner.off;
+            const vm_data_addr: u64 = INPUT_START + vaddr_off;
+            _ = inner.writeAll(acct.data); // no realloc slack, no align pad
+            vaddr_off += acct.data.len;
+
+            const vm_owner_addr: u64 = INPUT_START + vaddr_off;
+            _ = inner.writeAll(&acct.owner);
+            vaddr_off += 32;
+            const host_owner_off2 = inner.off - 32;
+
+            _ = inner.writeInt(u8, @intFromBool(acct.executable));
+            vaddr_off += 1;
+
+            // rent_epoch always = u64::MAX (mask_out_rent_epoch_in_vm_serialization).
+            _ = inner.writeInt(u64, std.math.maxInt(u64));
+            vaddr_off += 8;
+
+            layouts[i] = .{
+                .vm_key_addr = vm_key_addr,
+                .vm_owner_addr = vm_owner_addr,
+                .vm_lamports_addr = vm_lam_addr,
+                .vm_data_addr = vm_data_addr,
+                .original_data_len = acct.data.len,
+                .host_lamports_offset = host_lam_off,
+                .host_data_offset = host_data_off,
+                .host_owner_offset = host_owner_off2,
+                .is_duplicate = false,
+            };
+            continue;
+        }
+
         if (dup_of) |pos| {
             // Duplicate slot: 1-byte position + 7 zero pad. @prov:bpf.serialize-map
             _ = inner.writeInt(u8, pos);
@@ -539,7 +649,7 @@ pub fn serializeParametersAligned(
     // AGAVE-GOLDEN-VECTOR-HARNESS-2026-06-21.md. Inert unless the cfg bool is
     // set true by an active SIMD-0449 feature gate (every call site passes
     // false today → output byte-identical to baseline).
-    if (cfg.direct_account_pointers) {
+    if (cfg.direct_account_pointers and !cfg.is_loader_v1) {
         inner.fillWrite(alignPadForLen(inner.off), 0);
         for (layouts) |layout| {
             _ = inner.writeInt(u64, layout.vm_key_addr - 8);
