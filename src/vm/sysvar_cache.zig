@@ -171,9 +171,51 @@ pub const Rent = extern struct {
     burn_percent: u8,
 };
 
-/// In-memory EpochSchedule. The on-chain bincode form is 33 bytes:
-/// 4 × u64 (32 bytes) + 1 × bool (1 byte) — the warmup flag is bincode-encoded
-/// AS the FINAL byte (despite struct ordering). @prov:sysvar.wire-sizes
+/// In-memory EpochSchedule. The on-chain bincode form is 33 bytes, laid out
+/// in STRUCT DECLARATION ORDER (plain bincode has no field reordering and
+/// `solana-epoch-schedule-3.2.0/src/lib.rs:60-79`'s `#[derive(Serialize,
+/// Deserialize)]` carries no field-reordering attribute — `serde(rename_all
+/// = "camelCase")` only renames for human-readable formats, it does not
+/// touch bincode's positional layout):
+///   [0..8)   slots_per_epoch            (u64)
+///   [8..16)  leader_schedule_slot_offset(u64)
+///   [16]     warmup                     (bool, 1 byte)
+///   [17..25) first_normal_epoch         (u64)
+///   [25..33) first_normal_slot          (u64)
+/// i.e. `warmup` sits BETWEEN the two offset fields and the two
+/// first-normal-* fields, not after them.
+///
+/// vex-2026-07-18 (commission-update-allowed-formula-disagreement cluster):
+/// this exact wire layout was ALREADY independently re-derived and fixed for
+/// the BPF-facing syscall accessor -- see `syscalls.zig`'s `solGetEpochSchedule`
+/// doc comment ("PR-5an (2026-05-20): EpochSchedule wire-form vs in-memory
+/// layout fix"), which documents the identical [0..8)/[8..16)/[16]/[17..25)/
+/// [25..33) wire breakdown before reshaping it into Agave's padded 40-byte
+/// `#[repr(C)]` form. This typed `fromBytes`/`toBytes` pair had NOT been
+/// brought into line with that same wire layout: it decoded `warmup` as the
+/// FINAL byte (offset 32) instead of offset 16, which shifts
+/// `first_normal_epoch`/`first_normal_slot` one byte early and corrupts both
+/// for every real (non-zero) on-chain EpochSchedule. This is the root cause
+/// of `is_commission_update_allowed`'s (vote_program.zig) formula
+/// disagreement on the 12 UpdateCommission fixtures whose vote account
+/// decodes as V3/V4: `getEpochSchedule()` returned a `first_normal_slot`
+/// computed from the wrong byte range, which fed a materially different
+/// `relative_slot` into the (independently-verified-correct) midpoint
+/// formula, producing the OPPOSITE `allowed` boolean from Agave in all 12
+/// cases (confirmed by hand-decoding each fixture's raw EpochSchedule
+/// sysvar bytes with the CORRECT layout below and observing the result now
+/// matches `agave-4.2.0-beta.1-src/programs/vote/src/vote_state/mod.rs:992-
+/// 1004`'s `is_commission_update_allowed` in all 12 -- see this file's own
+/// "EpochSchedule.fromBytes -- warmup byte sits at offset 16" test and
+/// `vote_program.zig`'s "M9 vote KAT: is_commission_update_allowed on real
+/// fixture EpochSchedule/Clock bytes" for the exact byte-for-byte KATs).
+/// Any OTHER native-builtin consumer of
+/// `getEpochSchedule()`'s typed fields (`stake_program.zig`,
+/// `system_program.zig` per their own vex-058 references) was reading the
+/// same corrupted `first_normal_epoch`/`first_normal_slot` and is fixed by
+/// this same change — see this fix's own commit message for the
+/// backport-audit flag against voteforge's independent port of this
+/// formula. @prov:sysvar.wire-sizes
 pub const EpochSchedule = struct {
     slots_per_epoch: u64,
     leader_schedule_slot_offset: u64,
@@ -181,14 +223,15 @@ pub const EpochSchedule = struct {
     first_normal_epoch: u64,
     first_normal_slot: u64,
 
-    /// Serialise to canonical 33-byte bincode form.
+    /// Serialise to canonical 33-byte bincode form (declaration order --
+    /// see this struct's doc comment for the exact byte ranges).
     pub fn toBytes(self: EpochSchedule) [EPOCH_SCHEDULE_SIZE]u8 {
         var out: [EPOCH_SCHEDULE_SIZE]u8 = undefined;
         std.mem.writeInt(u64, out[0..8], self.slots_per_epoch, .little);
         std.mem.writeInt(u64, out[8..16], self.leader_schedule_slot_offset, .little);
-        std.mem.writeInt(u64, out[16..24], self.first_normal_epoch, .little);
-        std.mem.writeInt(u64, out[24..32], self.first_normal_slot, .little);
-        out[32] = if (self.warmup) 1 else 0;
+        out[16] = if (self.warmup) 1 else 0;
+        std.mem.writeInt(u64, out[17..25], self.first_normal_epoch, .little);
+        std.mem.writeInt(u64, out[25..33], self.first_normal_slot, .little);
         return out;
     }
 
@@ -197,9 +240,9 @@ pub const EpochSchedule = struct {
         return .{
             .slots_per_epoch = std.mem.readInt(u64, bytes[0..8], .little),
             .leader_schedule_slot_offset = std.mem.readInt(u64, bytes[8..16], .little),
-            .first_normal_epoch = std.mem.readInt(u64, bytes[16..24], .little),
-            .first_normal_slot = std.mem.readInt(u64, bytes[24..32], .little),
-            .warmup = bytes[32] != 0,
+            .warmup = bytes[16] != 0,
+            .first_normal_epoch = std.mem.readInt(u64, bytes[17..25], .little),
+            .first_normal_slot = std.mem.readInt(u64, bytes[25..33], .little),
         };
     }
 };
@@ -587,4 +630,37 @@ fn decodeStakeHistory(alloc: std.mem.Allocator, b: []const u8) SysvarError![]con
         out[i].deactivating = std.mem.readInt(u64, b[off + 24 ..][0..8], .little);
     }
     return out;
+}
+
+// ── vex-2026-07-18 (commission-update-allowed-formula-disagreement) ───────
+// KAT: raw EpochSchedule sysvar bytes lifted verbatim from
+// firedancer-io/test-vectors (pinned 31d8aa8a9b915816e944f9bc39c43c40d2c34fe3)
+// fixture vote/27aacde94491592f57960de69686db48fc3f03d4_3247128.fix's own
+// SYSVAR_EPOCH_SCHEDULE_ID account -- the exact bytes `getEpochSchedule()`
+// hands to `vote_program.zig`'s `isCommissionUpdateAllowed`. Before this fix,
+// `fromBytes` read `warmup` from offset 32 (the end) instead of offset 16,
+// producing `first_normal_epoch=3585`/`first_normal_slot=134209536` (neither
+// a real epoch-schedule value); the CORRECT declaration-order decode below
+// gives the real, well-known warmup-schedule constants
+// (`first_normal_epoch=14`, `first_normal_slot=524256` -- matches
+// `MINIMUM_SLOTS_PER_EPOCH=32` warmup arithmetic for `slots_per_epoch
+// =432000`, solana-epoch-schedule-3.2.0/src/lib.rs:43-46).
+test "EpochSchedule.fromBytes -- warmup byte sits at offset 16 (bincode declaration order), not offset 32" {
+    const raw = [_]u8{
+        0x80, 0x97, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x97, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xe0, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    };
+    const es = try EpochSchedule.fromBytes(&raw);
+    try std.testing.expectEqual(@as(u64, 432000), es.slots_per_epoch);
+    try std.testing.expectEqual(@as(u64, 432000), es.leader_schedule_slot_offset);
+    try std.testing.expectEqual(true, es.warmup);
+    try std.testing.expectEqual(@as(u64, 14), es.first_normal_epoch);
+    try std.testing.expectEqual(@as(u64, 524256), es.first_normal_slot);
+
+    // Round-trip: toBytes() must reproduce the exact same wire bytes.
+    const back = es.toBytes();
+    try std.testing.expectEqualSlices(u8, &raw, &back);
 }

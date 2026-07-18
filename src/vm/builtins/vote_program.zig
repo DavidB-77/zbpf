@@ -1219,6 +1219,43 @@ test "M9 vote: UpdateCommission wrong signer rejected" {
     try t.expectError(error.M9_Vote_MissingRequiredSignature, execute(h.ctx, &data));
 }
 
+// vex-2026-07-18 (commission-update-allowed-formula-disagreement cluster):
+// `isCommissionUpdateAllowed` itself (mod.rs:992-1004) was already correct
+// character-for-character -- the bug was upstream, in
+// `sysvar_cache.zig`'s `EpochSchedule.fromBytes` decoding `warmup` from the
+// wrong byte offset (see that fix's own doc comment) and so handing this
+// function a corrupted `first_normal_slot`. Both raw EpochSchedule/Clock
+// byte pairs below are lifted verbatim from firedancer-io/test-vectors
+// (pinned 31d8aa8a9b915816e944f9bc39c43c40d2c34fe3) UpdateCommission
+// fixtures whose vote account decodes as V3 (tag 2) -- i.e. genuinely
+// reaches this formula, not a codec-gap fallout. Before the sysvar_cache.zig
+// fix, both of these evaluated to the OPPOSITE boolean.
+test "M9 vote KAT: is_commission_update_allowed on real fixture EpochSchedule/Clock bytes -- too-late case (vote/27aacde9...3247128.fix, expected Custom(19)/CommissionUpdateTooLate)" {
+    const es_bytes = [_]u8{
+        0x80, 0x97, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x97, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xe0, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    };
+    const es = try svc.EpochSchedule.fromBytes(&es_bytes);
+    const slot: u64 = 3577270097; // this fixture's Clock.slot
+    try std.testing.expectEqual(false, isCommissionUpdateAllowed(slot, es));
+}
+
+test "M9 vote KAT: is_commission_update_allowed on real fixture EpochSchedule/Clock bytes -- allowed case (vote/ba211ee4...3247128.fix, expected AccountDataTooSmall, NOT CommissionUpdateTooLate)" {
+    const es_bytes = [_]u8{
+        0x80, 0x97, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80, 0x97, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0xe0, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    };
+    const es = try svc.EpochSchedule.fromBytes(&es_bytes);
+    const slot: u64 = 3741272422; // this fixture's Clock.slot
+    try std.testing.expectEqual(true, isCommissionUpdateAllowed(slot, es));
+}
+
 test "M9 vote: UpdateCommission success updates bps" {
     const t = std.testing;
     const node = [_]u8{0x11} ** 32;
