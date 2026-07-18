@@ -105,6 +105,14 @@ pub const SyscallError = error{
     /// src/sysvar.rs:27-33 `SyscallError::InvalidPointer`, NOT
     /// `EbpfError::AccessViolation` (distinct error_kind: SYSCALL, not EBPF).
     M6_InvalidPointer,
+    /// agave-4.2.0-beta.1-src/program-runtime/src/invoke_context.rs:731-740
+    /// (`get_check_aligned`) is false for the currently executing
+    /// instruction (its program is owned by the deprecated, unaligned-ABI
+    /// BPF loader V1) — every sysvar-getter hard-fails
+    /// `SyscallError::UnalignedPointer` unconditionally in that case,
+    /// checked BEFORE any pointer translation (sysvar.rs:22-25,205-208).
+    /// Distinct from `M6_AccessViolation` (a real memory-translation fault).
+    M6_UnalignedPointer,
     /// Argument shape rejected before translation.
     M6_InvalidArgument,
     /// Feature gate is off; agave returns NotSupported for the same case.
@@ -1665,6 +1673,20 @@ fn sysvarGetGeneric(
     const cost = std.math.add(u64, CuCost.sysvar_base_cost, type_size) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
 
+    // sysvar-getters RC6 (2026-07-18): agave-4.2.0-beta.1-src/syscalls/src/
+    // sysvar.rs:22-25 (`get_sysvar<T>`) unconditionally hard-fails
+    // `SyscallError::UnalignedPointer` when `!invoke_context.get_check_aligned()`
+    // -- i.e. whenever the CURRENTLY EXECUTING program is owned by the
+    // deprecated (unaligned-ABI) BPF loader V1 -- BEFORE touching var_addr at
+    // all. Order matters: this check comes right after CU consumption, ahead
+    // of the SIMD-0459 MM_INPUT_START gate below (sysvar.rs:22-33). Confirmed
+    // against 38 `sol_get_sysvar` fixtures sharing base `_369105`: 37/38 have
+    // `instr_ctx.accounts[program_id].owner == BPFLoader1111111111111111111111111111111111`
+    // (decoded via base58, not assumed) and expect exactly `error=8
+    // kind=SYSCALL` (SyscallError::UnalignedPointer, declaration-order
+    // discriminant 7 -> proto code 8).
+    if (!ic.check_aligned_active) return error.M6_UnalignedPointer;
+
     // sysvar-getters RC5 / quick-win #6 (CONFORMANCE-GAP-TRIAGE-PLAN-2026-07-17.md
     // §2 rank 6): this guard was PREMATURE (applied unconditionally) and the
     // WRONG error (AccessViolation instead of InvalidPointer). Agave's real
@@ -1732,6 +1754,11 @@ fn solGetEpochSchedule(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _:
     const cost = std.math.add(u64, CuCost.sysvar_base_cost, PADDED_SIZE) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
 
+    // sysvar-getters RC6 (2026-07-18) -- same check_aligned gate + citation
+    // as `sysvarGetGeneric` above (sysvar.rs:22-25's ordering applies
+    // identically to every one of these declare_builtin_function! getters).
+    if (!ic.check_aligned_active) return error.M6_UnalignedPointer;
+
     // sysvar-getters RC5 / quick-win #6 -- same fix + citation as
     // `sysvarGetGeneric` above: gate on the feature actually being active
     // (`ic.syscall_param_addr_restrict_active`) and raise
@@ -1788,6 +1815,9 @@ fn solGetRent(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _: u64) Sys
     const PADDED_SIZE: u64 = 24;
     const cost = std.math.add(u64, CuCost.sysvar_base_cost, PADDED_SIZE) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
+    // sysvar-getters RC6 (2026-07-18) -- check_aligned gate, see
+    // `sysvarGetGeneric`'s doc comment for the full citation.
+    if (!ic.check_aligned_active) return error.M6_UnalignedPointer;
     if (addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
 
     const dst = try translateMutSlice(ic, addr, PADDED_SIZE);
@@ -1804,6 +1834,9 @@ fn solGetEpochRewards(ic: *InvokeContext, addr: u64, _: u64, _: u64, _: u64, _: 
     const PADDED_SIZE: u64 = 96;
     const cost = std.math.add(u64, CuCost.sysvar_base_cost, PADDED_SIZE) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
+    // sysvar-getters RC6 (2026-07-18) -- check_aligned gate, see
+    // `sysvarGetGeneric`'s doc comment for the full citation.
+    if (!ic.check_aligned_active) return error.M6_UnalignedPointer;
     if (addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
 
     const dst = try translateMutSlice(ic, addr, PADDED_SIZE);
@@ -1846,13 +1879,23 @@ fn solGetSysvar(
         return error.M6_InvalidArgument, buf_cost) catch return error.M6_InvalidArgument;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
 
+    // sysvar-getters RC6 (2026-07-18): SIMD-0127's own getter has the SAME
+    // check_aligned gate as the typed getters, same position (right after CU
+    // consumption, ahead of the SIMD-0459 restrict check below) --
+    // agave-4.2.0-beta.1-src/syscalls/src/sysvar.rs:205-208
+    // (`SyscallGetSysvar::rust`). See `sysvarGetGeneric`'s doc comment
+    // (InvokeContext.check_aligned_active) for the full citation + fixture
+    // evidence.
+    if (!ic.check_aligned_active) return error.M6_UnalignedPointer;
+
     // Same RC5 / quick-win #6 defect class as `sysvarGetGeneric`/
     // `solGetEpochSchedule` above (this fn is SIMD-0127's generic getter,
     // gated by the SAME `syscall_parameter_address_restrictions` feature per
     // agave-4.2.0-beta.1-src/syscalls/src/sysvar.rs:213-219's `SyscallGetSysvar`)
     // -- was unconditional + wrong error type (AccessViolation instead of
     // InvalidPointer). This single call site accounts for the bulk of the
-    // `sol_get_sysvar` directory's our_bug count (108/246 baseline).
+    // `sol_get_sysvar` directory's our_bug count (103/246 baseline,
+    // CONFORMANCE-TRUE-NUMBERS-2026-07-18.md).
     if (var_addr >= memory.MM_INPUT_START and ic.syscall_param_addr_restrict_active) return error.M6_InvalidPointer;
 
     const var_dst = try translateMutSlice(ic, var_addr, length);

@@ -287,6 +287,22 @@ pub const InvokeContext = struct {
     vasa_active: bool = false,
     direct_mapping_active: bool = false,
 
+    /// agave-4.2.0-beta.1-src/program-runtime/src/invoke_context.rs:731-740
+    /// (`InvokeContext::get_check_aligned`): "Should alignment be enforced
+    /// during user pointer translation" -- true UNLESS the CURRENTLY
+    /// EXECUTING instruction's program owner is `bpf_loader_deprecated`
+    /// (`BPFLoader1111111111111111111111111111111111`, the truly-deprecated
+    /// unaligned-ABI V1 loader), in which case it is false for that whole
+    /// instruction. Defaults `true` (Agave's own `unwrap_or(true)` fallback
+    /// when no current instruction context resolves, and the correct
+    /// behavior for every dispatch path that hasn't been updated to set this
+    /// -- non-breaking default). Consumed by the sysvar-getter family
+    /// (`sysvarGetGeneric`/`solGetEpochSchedule`/`solGetRent`/
+    /// `solGetEpochRewards`/`solGetSysvar`, syscalls.zig) which each hard-fail
+    /// `SyscallError::UnalignedPointer` when this is false, UNCONDITIONALLY
+    /// (checked before translating any pointer -- sysvar.rs:22-25,205-208).
+    check_aligned_active: bool = true,
+
     /// HARDEN-2 (2026-06-16): Core-BPF Stake routing gate, threaded from the
     /// SAME per-bank live FeatureSet + slot the TOP-LEVEL gate
     /// (replay_stage.executeStakeInstruction:10901) reads, set at the identical
