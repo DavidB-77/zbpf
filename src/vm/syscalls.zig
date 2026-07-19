@@ -756,16 +756,24 @@ fn solSecp256k1Recover(
     // src/vex_crypto/secp256k1.zig:242 (recoverPublicKey).
     const rec_id: u2 = @intCast(recovery_id);
     const pk = vex_crypto.secp256k1.recoverPublicKey(hash_ptr, sig_ptr, rec_id) catch {
-        // vex_crypto.secp256k1.recoverPublicKey does not yet distinguish
-        // Agave's 3-way InvalidHash(1)/InvalidRecoveryId(2)/InvalidSignature(3)
-        // split (recovery_id is already validated above) -- every remaining
-        // failure (bad hash parse, bad signature parse, recovery math
-        // failure) is reported as InvalidSignature(3), the same code Agave
-        // itself uses for BOTH its signature-parse AND recovery-math failure
-        // arms (lib.rs:978-986; only the hash-parse arm, InvalidHash=1, is a
-        // known, disclosed approximation this fix does not distinguish).
-        // This does NOT affect the fixed property (soft- vs hard-fail); it
-        // is a narrower, separately-tracked residual precision gap.
+        // CORRECTION (conformance-grind fix, 2026-07-19): this arm does NOT
+        // approximate Agave's InvalidHash(1) as InvalidSignature(3) -- it is
+        // BYTE-IDENTICAL to Agave, because InvalidHash(1) is unreachable in
+        // real Agave's own `SyscallSecp256k1Recover` (agave-4.2.0-beta.1-src/
+        // syscalls/src/lib.rs:956-961,969-970): `hash` is translated via
+        // `translate_slice::<u8>(..., keccak::HASH_BYTES as u64, ...)` --
+        // `keccak::HASH_BYTES` (solana-hash 4.x, `pub const HASH_BYTES: usize
+        // = 32`) is a compile-time constant, so `hash.len()` is ALWAYS
+        // exactly 32 by the time `libsecp256k1::Message::parse_slice(hash)`
+        // runs. `Message::parse_slice`'s only failure mode (libsecp256k1
+        // 0.7.2, src/lib.rs:701-709: `if p.len() != MESSAGE_SIZE { return
+        // Err(...) }`) can therefore never trigger -- `InvalidHash` is dead
+        // code in Agave's real syscall, not merely rare. `recovery_id` is
+        // already validated above (-> InvalidRecoveryId=2); every remaining
+        // failure (bad signature parse OR recovery math failure) genuinely
+        // IS InvalidSignature(3) in Agave too (lib.rs:978-986, both arms use
+        // the same code) -- so returning InvalidSignature(3) here for
+        // anything past the recovery-id check is exact, not approximate.
         traceExit("sol_secp256k1_recover", SECP256K1_INVALID_SIGNATURE);
         return SECP256K1_INVALID_SIGNATURE;
     };
