@@ -199,6 +199,12 @@ pub const SyscallError = error{
     M6_PdaNotDerivable,
     /// MAX seeds / seed length / nonce exceeded.
     M6_PdaInputTooLarge,
+    /// Seed-table `seeds_len * sizeof(VmSlice<u8>)` doesn't fit an `isize` --
+    /// agave's `translate_slice_inner!` macro (program-runtime/src/memory.rs)
+    /// rejects this BEFORE the MAX_SEEDS length-count check ever runs, so it
+    /// maps to `SyscallError::InvalidLength`, NOT `BadSeeds` like
+    /// `M6_PdaInputTooLarge` above.
+    M6_PdaSeedTableLengthOverflow,
     /// Set-return-data oversized (>1024 bytes per agave MAX_RETURN_DATA).
     M6_ReturnDataTooLarge,
     /// Memcpy/memmove src and dst overlap (agave SyscallError::CopyOverlapping).
@@ -1590,9 +1596,33 @@ fn readSeedTable(
     storage: *[MAX_SEEDS][]const u8,
 ) SyscallError![]const []const u8 {
     if (seeds_len == 0) return storage[0..0];
+    // Overflow-first ordering (conformance-grind fix, 2026-07-19): Agave's
+    // real `translate_and_check_program_address_inputs` (agave-4.2.0-beta.1-
+    // src/syscalls/src/lib.rs:816-818) calls `translate_slice::<VmSlice<u8>>`
+    // BEFORE checking `untranslated_seeds.len() > MAX_SEEDS` -- and
+    // `translate_slice`'s own macro (program-runtime/src/memory.rs:60-93,
+    // `translate_slice_inner!`) computes `total_size =
+    // len.saturating_mul(size_of::<T>())` and fails with
+    // `MemoryTranslationError::InvalidLength` (-> `SyscallError::InvalidLength`,
+    // proto code 15) whenever `total_size` doesn't fit in an `isize`, BEFORE
+    // the length-count check ever runs. A `seeds_len` large enough to
+    // overflow (e.g. a fuzzer-supplied ~2^63-range garbage value) therefore
+    // hits `InvalidLength`, NOT `SyscallError::BadSeeds`/`MaxSeedLengthExceeded`
+    // (proto 6) -- even though both are "seeds_len is too large" in some
+    // sense, they are different real Agave errors depending on WHICH check
+    // fires first. zbpf previously checked `seeds_len > MAX_SEEDS` first
+    // unconditionally, collapsing both cases into one `M6_PdaInputTooLarge`
+    // (-> BadSeeds always) -- wrong for the overflow case. Confirmed via a
+    // temporary diagnostic against the real corpus: `create_program_address/
+    // aeeb7afa...1444163.fix` (seeds_len=0x5497c1bcf46abceb) and
+    // `try_find_program_address/d3e7db89...286202.fix`
+    // (seeds_len=0x6b4a07bf94b99da2) both expect `error=15`, while a normal
+    // "too many seeds" fixture (seeds_len=0x41=65) expects `error=6`.
+    const ISIZE_MAX: u64 = @intCast(std.math.maxInt(isize));
+    const total_size: u64 = std.math.mul(u64, seeds_len, VM_SLICE_SIZE) catch std.math.maxInt(u64);
+    if (total_size > ISIZE_MAX) return error.M6_PdaSeedTableLengthOverflow;
     if (seeds_len > MAX_SEEDS) return error.M6_PdaInputTooLarge;
-    const raw = try translateConstSlice(ic, seeds_addr, std.math.mul(u64, seeds_len, VM_SLICE_SIZE) catch
-        return error.M6_PdaInputTooLarge);
+    const raw = try translateConstSlice(ic, seeds_addr, total_size);
     var i: usize = 0;
     var idx: usize = 0;
     while (i < raw.len) : (i += @intCast(VM_SLICE_SIZE)) {
