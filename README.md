@@ -29,7 +29,7 @@ is the CU number the validator would report for the same pair.
 - [The public API](#the-public-api)
 - [Architecture](#architecture)
 - [Module inventory](#module-inventory)
-- [Scope and status (M2)](#scope-and-status-m2)
+- [Scope and status](#scope-and-status)
 - [Roadmap](#roadmap)
 - [Provenance](#provenance)
 - [Build and test](#build-and-test)
@@ -87,8 +87,8 @@ more) against `anza-xyz/agave @ 4.2.0-beta.0`. When `zbpf` reports
 would charge for the same program and inputs — not a ballpark, not "close
 enough for a fuzzer."
 
-This is proven in-repository, not just asserted: the M1 known-answer test
-(`src/test_hello_kat.zig`) asserts `consumed_cu == 105` for the
+This is proven in-repository, not just asserted: the initial load/verify/run
+known-answer test (`src/test_hello_kat.zig`) asserts `consumed_cu == 105` for the
 `hello_zig.so` fixture, matching the number the in-tree Vexor
 `program_test.zig` harness reports for byte-identical inputs. Any change that
 moves that number is treated as a metering regression, not a number to
@@ -122,7 +122,7 @@ secp256k1 / hashes) extracted alongside `zbpf` from the same validator. You
 do not need to depend on `zolcrypt` directly — Zig's package manager resolves
 it transitively — but its presence is why `zbpf` has no `blst`/C link
 dependency for anything except the (stubbed-off) BLS12-381 syscall path; see
-[Scope and status](#scope-and-status-m2).
+[Scope and status](#scope-and-status).
 
 Then wire the module import in your `build.zig`:
 
@@ -133,7 +133,7 @@ exe.root_module.addImport("zbpf", zbpf_dep.module("zbpf"));
 
 ### Run a program
 
-This is the real shape of the M1 known-answer test in
+This is the real shape of the initial load/verify/run known-answer test in
 `src/test_hello_kat.zig`, trimmed for the README — load a Zig-SDK
 "hello world" `.so`, run it, and read back the result:
 
@@ -191,7 +191,7 @@ pub fn main() !void {
 `hello_zig.so` is a `solana-zig`-compiled hello-world (EM_SBF / sBPF v0)
 whose entrypoint ignores the input region entirely, calls
 `sol_log_("Hello world from Zig!")`, and returns `0` — it is the ship-in-repo
-fixture at `tests/bpf_fixtures/hello_zig.so`, used by the M1 gate test.
+fixture at `tests/bpf_fixtures/hello_zig.so`, used by the initial load/verify/run gate test.
 
 ### Reusing a Session across multiple runs
 
@@ -257,8 +257,8 @@ cache down. This is what the quickstart example above uses.
 | `slot` | `u64` | `0` | Slot value used for program-cache staleness checks. |
 | `heap_region_bytes` | `u32` | `MAX_HEAP_FRAME_BYTES` (`256 * 1024`) | VM heap **region** size (the production caller size). |
 | `requested_heap_bytes` | `u32` | `MIN_HEAP_FRAME_BYTES` (`32 * 1024`) | Heap size used for the CU charge — the 32 KiB default costs 0 extra CU (no `RequestHeapFrame`). |
-| `feature_set` | `FeatureSet` | `.{}` | Feature-activation posture (M2). Default is the M1 pre-activation snapshot (every SIMD gate off, CPI nesting 5). See [`zbpf.FeatureSet`](#zbpffeatureset) below. |
-| `native_resolver` | `?NativeProgramResolver` | `null` | Caller-supplied native-program CPI resolver (M2). `null` = the default no-native-programs resolver. See [`zbpf.NativeProgramResolver`](#zbpfnativeprogramresolver--zbpfdefaultresolver). |
+| `feature_set` | `FeatureSet` | `.{}` | Feature-activation posture (runtime-configurable, from the CPI-resolver-seam phase). Default is the initial pre-activation snapshot (every SIMD gate off, CPI nesting 5). See [`zbpf.FeatureSet`](#zbpffeatureset) below. |
+| `native_resolver` | `?NativeProgramResolver` | `null` | Caller-supplied native-program CPI resolver (from the CPI-resolver-seam phase). `null` = the default no-native-programs resolver. See [`zbpf.NativeProgramResolver`](#zbpfnativeprogramresolver--zbpfdefaultresolver). |
 
 ### `zbpf.RunResult`
 
@@ -304,24 +304,26 @@ pub const AccountMutation = struct {
 
 ### `zbpf.FeatureSet`
 
-A plain struct of Agave SIMD feature-gate booleans, surfaced (M2) so an
-embedder can choose an activation posture at runtime instead of inheriting a
-value baked into the binary. The default (`.{}`) is the M1 pre-activation
-snapshot — every gate `false`, CPI nesting depth 5 — which is exactly what
-makes the checked-in CU constants (`105`, `153`) reproducible; supplying it is
+A plain struct of Agave SIMD feature-gate booleans, surfaced as a runtime
+config (in the CPI-resolver-seam phase) so an embedder can choose an
+activation posture at runtime instead of inheriting a value baked into the
+binary. The default (`.{}`) is the initial pre-activation snapshot — every
+gate `false`, CPI nesting depth 5 — which is exactly what makes the
+checked-in CU constants (`105`, `153`) reproducible; supplying it is
 optional. Field names mirror the `InvokeContext` gate booleans 1:1
 (`vasa`, `direct_mapping`, `direct_account_pointers`, `sha512_syscall`,
 `alt_bn128_little_endian`, `alt_bn128_g2`, `poseidon_enforce_padding`,
 `enable_bls12_381_syscall`, `stake_bpf`, `alt_bpf`,
 `raise_cpi_nesting_limit_to_8`, `syscall_param_addr_restrict`). This replaces
-M1's compile-time `SIMD_PORT_FORCE_OFF_*` constants.
+the earlier compile-time `SIMD_PORT_FORCE_OFF_*` constants from the initial
+load/verify/run phase.
 
 ```zig
 var result = try zbpf.run(alloc, .{
     .program_id = pid,
     .elf_bytes = elf,
     .accounts = accounts,
-    .feature_set = .{ .direct_mapping = true }, // opt into one gate; rest stay M1-default
+    .feature_set = .{ .direct_mapping = true }, // opt into one gate; rest stay at the initial default
 });
 ```
 
@@ -360,18 +362,18 @@ embedder that has no business running Solana's System/Vote/Stake logic at all.
 Pure-BPF programs (anything that doesn't CPI into a native program) run
 unaffected.
 
-**M2 wired this end-to-end.** The resolver is now threaded through
+**The CPI-resolver-seam phase wired this end-to-end.** The resolver is now threaded through
 `InvokeContext` (`native_resolver_ctx` / `native_resolver_vtable`), and
 `cpi.zig`'s native-vs-BPF routing consults the *caller-supplied* resolver
 rather than a hardwired builtins module — set `RunOptions.native_resolver` to
 your own implementation and a CPI into a program your resolver claims as a
-builtin is dispatched to it. The in-repo M2 gate
+builtin is dispatched to it. The in-repo gate from that phase
 (`src/test_cpi_resolver_kat.zig`) proves this with a **mock resolver**: a real
 `sol_invoke_signed` CPI (from the `cpi_invoke_zig.so` fixture) into a synthetic
 native id is routed to the mock and returns `r0 = 0`, while the default
 resolver reports that same id is not a builtin.
 
-**M3 ships the real bridge.** `zbpf.builtinsResolver()` wraps Vexor's real
+**The builtins-bridge phase ships the real bridge.** `zbpf.builtinsResolver()` wraps Vexor's real
 `builtins/` layer (System / Vote / Stake / Config / ComputeBudget /
 AddressLookupTable / ZkElGamalProof / FeatureGate) behind this same interface,
 so a CPI into a *real* native program dispatches to the real handler. Pass it
@@ -388,7 +390,7 @@ var result = try zbpf.run(alloc, .{
 
 The null-default is still the no-native `defaultResolver()` (the fuzzer /
 non-Solana-embedder posture above) — the real builtins are strictly opt-in.
-The M3 gates (`src/test_builtins_bridge_kat.zig`) drive System (a Transfer that
+The builtins-bridge-phase gates (`src/test_builtins_bridge_kat.zig`) drive System (a Transfer that
 moves lamports 100/0 → 70/30) and ComputeBudget (its declared 150-CU charge)
 through the real bridge, and run the vendored builtins layer's own ~232 inline
 KATs against zbpf's core; `zbpf.builtinsSelfTest()` reports all eight native
@@ -421,7 +423,7 @@ own memory map — every vendored VM module is re-exported under `zbpf.vm`:
        ▼                                                    ▼
  ┌────────────┐    ix data +     ┌────────────────────┐
  │serialize.zig│──accounts──────▶│  5-region memory map │
- │ (M5 layout) │                 │    (memory.zig)      │
+ │(input region)│                │    (memory.zig)      │
  └────────────┘                 │  text/rodata, stack,  │
                                   │  heap, input region   │
                                   └──────────┬────────────┘
@@ -467,8 +469,8 @@ call:
    entry points, …).
 5. **Build the `InvokeContext`.** The compute meter, the instruction stack
    (CPI depth), the sysvar cache, and every SIMD feature-gate boolean live
-   here (`invoke_ctx.zig`). M1 sets every feature gate to its pre-activation
-   (`false`) value — see [Scope and status](#scope-and-status-m2).
+   here (`invoke_ctx.zig`). The initial load/verify/run phase sets every feature gate to its pre-activation
+   (`false`) value — see [Scope and status](#scope-and-status).
 6. **Run the `Vm`.** `interpreter.Vm.init` + `.run()` executes the program
    opcode by opcode against the memory map, charging compute as it goes,
    dispatching `syscall` instructions through the registry (which may itself
@@ -500,7 +502,7 @@ ops, `sol_poseidon`, `sol_secp256k1_recover`, etc.). Rather than fork
 `src/crypto/compat.zig`, that re-exports `zolcrypt`'s modules under the
 `vex_crypto` name `syscalls.zig` expects — this keeps `syscalls.zig`
 byte-identical to the in-tree validator copy, which matters for the
-drift-mitigation story in [Scope and status](#scope-and-status-m2). See
+drift-mitigation story in [Scope and status](#scope-and-status). See
 `build.zig` for the exact module wiring (`zolcrypt` dependency →
 `crypto_shim` module → `vex_crypto` import name → `zbpf` module).
 
@@ -528,18 +530,18 @@ marked accordingly.
 | `src/vm/v2_program_cache.zig` | 238 | The pubkey-keyed executable cache `Session` owns — avoids re-parsing/re-verifying an ELF already seen this session. |
 | `src/vm/heap_trace.zig` | 267 | Optional heap read/write tracing instrumentation (diagnostic, not required for correctness). |
 | `src/vm/native_resolver.zig` | 156 | **Package-owned.** The `NativeProgramResolver` vtable + default no-native-programs resolver described above. |
-| `src/vm/builtins/` | ~9k | **M3, vendored.** Vexor's native builtin programs (System/Vote/Stake/Config/ComputeBudget/ALT/ZkElGamalProof/FeatureGate) + their `test_harness.zig`; `mod.zig` is the `isBuiltin`/`dispatch` registry the bridge wraps. |
-| `src/vm/zksdk/` | ~7.8k | **M3, vendored.** The pure-Zig ZK-ElGamal proof layer (ElGamal/Pedersen/range + sigma proofs) backing the ZkElGamalProof builtin; self-contained (no `vex_crypto` edge). |
-| `src/vm/builtins_resolver.zig` | 100 | **Package-owned (M3).** Wraps `builtins/mod.zig` as a concrete `NativeProgramResolver` — the `zbpf.builtinsResolver()` real bridge. |
+| `src/vm/builtins/` | ~9k | **Builtins-bridge phase, vendored.** Vexor's native builtin programs (System/Vote/Stake/Config/ComputeBudget/ALT/ZkElGamalProof/FeatureGate) + their `test_harness.zig`; `mod.zig` is the `isBuiltin`/`dispatch` registry the bridge wraps. |
+| `src/vm/zksdk/` | ~7.8k | **Builtins-bridge phase, vendored.** The pure-Zig ZK-ElGamal proof layer (ElGamal/Pedersen/range + sigma proofs) backing the ZkElGamalProof builtin; self-contained (no `vex_crypto` edge). |
+| `src/vm/builtins_resolver.zig` | 100 | **Package-owned (builtins-bridge phase).** Wraps `builtins/mod.zig` as a concrete `NativeProgramResolver` — the `zbpf.builtinsResolver()` real bridge. |
 | `src/vm/dispatch_mode.zig` | 113 | Small runtime v1/v2/shadow mode flag inherited from the validator; largely a no-op for `zbpf` embedders (always `.v2` during a `Session.run`). |
-| `src/crypto/bls12_381_syscall.zig` | 122 | Signature-matching **stub** for the BLS12-381 syscall surface (no `blst` FFI) — see [Scope and status](#scope-and-status-m2). |
+| `src/crypto/bls12_381_syscall.zig` | 122 | Signature-matching **stub** for the BLS12-381 syscall surface (no `blst` FFI) — see [Scope and status](#scope-and-status). |
 | `src/vm/interp_breadcrumb.zig` | 53 | Per-instruction breadcrumb state for interpreter panic localization; libc-free by design so it doesn't drag libc into test builds. |
-| `src/vm/stake_bpf_flag.zig` | 53 | Inherited env-gated flag for the Stake-program dual-path switch; inert unless a caller sets `VEX_STAKE_BPF` and wires a Stake CPI path (M1 has neither). |
+| `src/vm/stake_bpf_flag.zig` | 53 | Inherited env-gated flag for the Stake-program dual-path switch; inert unless a caller sets `VEX_STAKE_BPF` and wires a Stake CPI path (neither exists yet). |
 | `src/crypto/compat.zig` | 33 | **Package-owned.** The `vex_crypto`-shaped shim over `zolcrypt` described above. |
 | `src/root.zig` | 60 | **Package-owned.** Public package root — re-exports only, no logic. |
-| `src/test_hello_kat.zig` | 67 | **Package-owned.** The M1 hello known-answer test (see below). |
-| `src/test_counter_kat.zig` | 92 | **Package-owned.** M2 multi-account KAT (`counter_zig.so`: two accounts read+written, byte-exact mutations, stable CU). |
-| `src/test_cpi_resolver_kat.zig` | 129 | **Package-owned.** M2 `NativeProgramResolver` seam KAT (mock-dispatched `sol_invoke_signed` CPI + default-resolver contract). |
+| `src/test_hello_kat.zig` | 67 | **Package-owned.** The initial hello known-answer test (see below). |
+| `src/test_counter_kat.zig` | 92 | **Package-owned.** CPI-resolver-seam-phase multi-account KAT (`counter_zig.so`: two accounts read+written, byte-exact mutations, stable CU). |
+| `src/test_cpi_resolver_kat.zig` | 129 | **Package-owned.** CPI-resolver-seam-phase `NativeProgramResolver` seam KAT (mock-dispatched `sol_invoke_signed` CPI + default-resolver contract). |
 | `src/test_programs.zig` | — | **Package-owned.** Behavioral KATs for the adversarial fixtures: compute scaling, budget exhaustion, OOB memory fault, multi-log ordering, non-zero return propagation. |
 | `src/test_cu_regression.zig` | — | **Package-owned.** The exact-CU snapshot table (one row per fixture/input) — the drift guard. See [TESTING.md](TESTING.md#the-cu-regression-table). |
 | `src/test_malformed_elf.zig` | — | **Package-owned.** Corrupted-ELF rejection KATs (truncated / bad class / bad machine / bad entrypoint / OOB relocation → clean reject, no host crash). |
@@ -560,19 +562,20 @@ in transitively through the `zbpf` module graph — running `zig build test`
 therefore exercises all of them, not just the top-level KAT (see
 [Build and test](#build-and-test)).
 
-## Scope and status (M2)
+## Scope and status
 
-`zbpf` is at milestone **M3: "real builtins bridge + independent cross-run
-parity + anti-drift CI."** M3 builds on M2 ("CPI resolver seam + feature-set
-surfacing + multi-account CU parity"), which built on M1 ("load, verify, and run
-a real `.so` standalone"). This section is a deliberately honest account of what
-that does and does not mean; the per-milestone deltas live in
-[CHANGELOG.md](CHANGELOG.md), and the "What M2 closed" list below is retained for
-context. The M3 additions — the real `builtinsResolver()`, the
+`zbpf` is currently at the **"real builtins bridge + independent cross-run
+parity + anti-drift CI"** phase. That phase builds on an earlier **"CPI
+resolver seam + feature-set surfacing + multi-account CU parity"** phase,
+which itself built on the initial **"load, verify, and run
+a real `.so` standalone"** phase. This section is a deliberately honest account of what
+that does and does not mean; the per-phase deltas live in
+[CHANGELOG.md](CHANGELOG.md), and the "What the CPI-resolver-seam phase closed" list below is retained for
+context. The additions from the current phase — the real `builtinsResolver()`, the
 `test-builtins-parity` cross-run, the BLS/zk scope split, and the anti-drift CI —
 are marked inline in the deferred list and the [Roadmap](#roadmap).
 
-**What M2 closed (all proven by in-repo gate tests, `zig build test` →
+**What the CPI-resolver-seam phase closed (all proven by in-repo gate tests, `zig build test` →
 221/221 tests across 7 targets):**
 
 - **CPI native-program resolver, threaded end-to-end.** The
@@ -580,15 +583,15 @@ are marked inline in the deferred list and the [Roadmap](#roadmap).
   (`native_resolver_ctx` / `native_resolver_vtable`), and `cpi.zig`'s
   native-vs-BPF routing consults the *caller-supplied* resolver instead of a
   hardwired builtins module. Embedders set `RunOptions.native_resolver`; the
-  default stays the no-native-programs resolver (M1 behavior). The gate
+  default stays the no-native-programs resolver (the initial-phase behavior). The gate
   (`src/test_cpi_resolver_kat.zig`) drives a **real `sol_invoke_signed` CPI**
   (fixture `cpi_invoke_zig.so`) into a synthetic native id: under a **mock
   resolver** the CPI is routed and dispatched (`r0 = 0`, dispatch counter = 1);
   under the default resolver that same id is reported as not-a-builtin.
-- **Feature set surfaced as a runtime config.** M1's compile-time
+- **Feature set surfaced as a runtime config.** The initial phase's compile-time
   `SIMD_PORT_FORCE_OFF_*` constants are replaced by
   [`zbpf.FeatureSet`](#zbpffeatureset) on `RunOptions`. The default (`.{}`) is
-  the M1 pre-activation snapshot, so existing behavior/CU are byte-identical;
+  the initial pre-activation snapshot, so existing behavior/CU are byte-identical;
   an embedder can now flip individual gates toward live-cluster posture.
 - **Multi-account CU-parity fixture.** `src/test_counter_kat.zig` runs
   `counter_zig.so` (a `solana-zig` program that reads AND writes two accounts,
@@ -598,9 +601,9 @@ are marked inline in the deferred list and the [Roadmap](#roadmap).
   same the in-tree `program_test.zig` harness reports for identical inputs
   (see the parity note under [Roadmap](#roadmap)).
 
-**What M2 deliberately does *not* cover (deferred to M3):**
+**What the CPI-resolver-seam phase deliberately does *not* cover (deferred to the builtins-bridge phase):**
 
-- **No real native-builtins bridge.** *(Closed in M3.)* Vexor's `builtins/`
+- **No real native-builtins bridge.** *(Closed in the builtins-bridge phase.)* Vexor's `builtins/`
   layer is now vendored and wrapped as `zbpf.builtinsResolver()`; a CPI into a
   real System / Vote / Stake / Config / ComputeBudget / ALT / ZkElGamal / Feature
   Gate program dispatches to the real handler. SPL Token is not a builtin in
@@ -610,18 +613,18 @@ are marked inline in the deferred list and the [Roadmap](#roadmap).
   fee/rent collection, no transaction-wide sequencing — one instruction
   against one set of account snapshots per call.
 - **Feature-set default is still pre-activation.** The `FeatureSet` default is
-  the frozen M1 snapshot. Non-default postures are wired through but not yet
+  the frozen initial-phase snapshot. Non-default postures are wired through but not yet
   KAT'd against the live cluster; treat activated gates as embedder-driven,
-  not parity-guaranteed, until M3.
-- **BLS12-381 is gated off, not implemented** — and **explicitly out of M3
-  scope** (operator-ratified split). The production BLS12-381 syscall path links
+  not parity-guaranteed, until the builtins-bridge phase.
+- **BLS12-381 is gated off, not implemented** — and **explicitly out of the
+  builtins-bridge phase's scope** (operator-ratified split). The production BLS12-381 syscall path links
   the `blst` C library via FFI; `zbpf` is pure-Zig-linked only.
   `src/crypto/bls12_381_syscall.zig` is a signature-matching stub whose every
   operation reports "unsupported." Because `enable_bls12_381_syscall` defaults
   `false`, this stub path is never reached; flipping the gate reaches a clean
   "unsupported" result, never a wrong answer. A pure-Zig BLS12-381 tower is a
   major standalone crypto initiative queued separately in `zolcrypt` — it does
-  not gate zbpf M3. See [CHANGELOG](CHANGELOG.md).
+  not gate this phase of zbpf. See [CHANGELOG](CHANGELOG.md).
 - **ZkElGamal, by contrast, is shipped.** The full `zksdk/` proof layer is
   vendored and the ZkElGamalProof builtin is live in the default build (its
   range/sigma-proof KATs run under `test-builtins-bridge`). A future
@@ -654,17 +657,17 @@ copy automatically appears here, or vice versa. Concretely, that means:
 - **Mitigation (planned, not yet built):** a scheduled parity-diff CI job
   that re-runs `zbpf`'s fixture set against whatever the validator's VM HEAD
   currently reports, so divergence is caught on a cadence rather than
-  discovered by surprise. This is an M3 item — see [Roadmap](#roadmap).
+  discovered by surprise. This is a builtins-bridge-phase item — see [Roadmap](#roadmap).
 
 If you need day-of live-testnet feature currency rather than a fixed,
-reproducible M1 snapshot, track the roadmap below or watch for the M3
+reproducible initial-phase snapshot, track the roadmap below or watch for the
 scheduled-parity-CI signal before relying on `zbpf` for anything
 consensus-adjacent.
 
 ## Roadmap
 
-**M2 — CPI resolver seam + feature-set surfacing + multi-account CU parity.
-✅ DONE** (see [Scope and status](#scope-and-status-m2)).
+**CPI resolver seam + feature-set surfacing + multi-account CU parity.
+✅ DONE** (see [Scope and status](#scope-and-status)).
 
 - ✅ Threaded a caller-supplied `NativeProgramResolver` through
   `InvokeContext` so `cpi.zig`'s native-vs-BPF routing calls the vtable
@@ -673,30 +676,30 @@ consensus-adjacent.
 - ✅ Added a multi-account fixture (`counter_zig.so`, reads+writes two
   accounts) with byte-exact mutation assertions and a stable checked-in CU.
 - ✅ Replaced the compile-time `SIMD_PORT_FORCE_OFF_*` constants with a runtime
-  `FeatureSet` config on `RunOptions` (default = M1 pre-activation snapshot).
+  `FeatureSet` config on `RunOptions` (default = initial-phase pre-activation snapshot).
 
-  **Parity-proof method (and its M2 caveat).** The CU numbers zbpf asserts
+  **Parity-proof method (and its caveat at the time).** The CU numbers zbpf asserts
   (`105`, `153`) are the *engine's own* output, and zbpf's engine is a
   byte-for-byte copy of the validator's `vex_bpf2`, so by construction they
   equal what the in-tree `program_test.zig` harness reports for identical
   inputs — that harness is "pure glue" over the same
   `v2DispatchBpfProgramMetered`. A fully-independent cross-run (feeding the
   same `.so` + account snapshots through the in-tree CLI and diffing) is the
-  M3 confirmation; the M2 CLI (`vexor-program-test`) does not yet accept
-  custom multi-account snapshots on its command line, so M2 asserts internal
+  confirmation the next phase provides; at this point the CLI (`vexor-program-test`) does not yet accept
+  custom multi-account snapshots on its command line, so this phase asserts internal
   consistency + documents the method rather than performing the cross-run.
 
-**M3 — real builtins bridge, deeper parity, polish, docs, and anti-drift CI.
+**Real builtins bridge, deeper parity, polish, docs, and anti-drift CI.
 ✅ DONE** (see [CHANGELOG](CHANGELOG.md)).
 
 - ✅ Shipped Vexor's `builtins/` layer (System/Vote/Stake/Config/ComputeBudget/
-  ALT/ZkElGamal/FeatureGate) behind the M2 `NativeProgramResolver` as
+  ALT/ZkElGamal/FeatureGate) behind the CPI-resolver-seam phase's `NativeProgramResolver` as
   `zbpf.builtinsResolver()`, so a CPI into a *real* native program dispatches
-  correctly — replacing M2's mock-only proof. The no-native `defaultResolver()`
+  correctly — replacing the earlier mock-only proof. The no-native `defaultResolver()`
   stays the null-default; the real builtins are opt-in.
 - ✅ Extended the parity harness (`test-builtins-parity`) to diff CU +
   post-state byte-for-byte across multi-account snapshots against the frozen
-  in-tree-engine reference (the independent cross-run the M2 note deferred),
+  in-tree-engine reference (the independent cross-run the earlier phase's note deferred),
   and exercised the real System/ComputeBudget handlers'
   state/CU through `test-builtins-bridge`.
 - ✅ Per-module API documentation (doc comments on public decls) and this
@@ -705,9 +708,9 @@ consensus-adjacent.
   the fixture corpus on a cadence, giving the "copy-out, not shared" vendoring
   model an automated drift tripwire instead of manual back-porting alone.
 - ✅ CI: `zig build test` on every push; a cold clone + `zig build test`
-  succeeding with no manual path setup is the M3 acceptance gate (demonstrated).
+  succeeding with no manual path setup is the acceptance gate for this phase (demonstrated).
 
-- **Split out of M3 (deliberate):** a pure-Zig BLS12-381 implementation in
+- **Split out (deliberate):** a pure-Zig BLS12-381 implementation in
   `zolcrypt` (a major standalone crypto initiative; `enable_bls12_381_syscall`
   stays a documented gated stub), and an opt-in `-Dzk_elgamal` build-size
   opt-out (ZkElGamal itself ships in the default build).
@@ -789,7 +792,7 @@ a standing rule, applied even when the validator is down:
 nice -n 19 ionice -c3 taskset -c 28-31 zig build test
 ```
 
-As of this writing (M3), `zig build test` reports **`488/488 tests passed`**
+As of this writing, at the current (builtins-bridge) phase, `zig build test` reports **`488/488 tests passed`**
 across 9 targets:
 
 ```
@@ -807,15 +810,15 @@ The nine gate targets:
 
 | Target | Gates |
 |---|---|
-| `test-hello` | M1 hello KAT (`CU==105`). |
-| `test-counter` | M2 multi-account read/write + stable `CU==153`. |
-| `test-cpi-resolver` | M2 `NativeProgramResolver` seam: mock-dispatched CPI + default-resolver contract. |
+| `test-hello` | Initial-phase hello KAT (`CU==105`). |
+| `test-counter` | CPI-resolver-seam-phase multi-account read/write + stable `CU==153`. |
+| `test-cpi-resolver` | CPI-resolver-seam-phase `NativeProgramResolver` seam: mock-dispatched CPI + default-resolver contract. |
 | `test-programs` | Behavioral KATs for the adversarial fixtures. |
 | `test-cu-regression` | The exact-CU snapshot table (drift guard). |
 | `test-malformed-elf` | Corrupted-ELF images all rejected cleanly, no host crash. |
 | `test-determinism` | Identical inputs → byte-identical result + CU across 5 runs. |
-| `test-builtins-bridge` | **M3:** real System/ComputeBudget through `builtinsResolver()` (incl. the full `cpi.zig` path) + the vendored builtins/zksdk layer's own ~232 inline KATs + `builtinsSelfTest()`. |
-| `test-builtins-parity` | **M3:** independent cross-run — full post-state + exact CU diffed byte-for-byte vs the in-tree-engine reference (`counter_zig`, `arith_zig`, `compute_loop_zig`). |
+| `test-builtins-bridge` | **Builtins-bridge phase:** real System/ComputeBudget through `builtinsResolver()` (incl. the full `cpi.zig` path) + the vendored builtins/zksdk layer's own ~232 inline KATs + `builtinsSelfTest()`. |
+| `test-builtins-parity` | **Builtins-bridge phase:** independent cross-run — full post-state + exact CU diffed byte-for-byte vs the in-tree-engine reference (`counter_zig`, `arith_zig`, `compute_loop_zig`). |
 
 ### CU-regression table (anchors)
 
@@ -850,3 +853,7 @@ faithful-to-validator note on why the v0 lenient loader validates identity via
 
 Apache-2.0. See `LICENSE` for the full license text and `NOTICE` for
 provenance and third-party attribution detail.
+
+---
+
+Apache-2.0. Part of the Vexor ecosystem — vexornode.xyz.
