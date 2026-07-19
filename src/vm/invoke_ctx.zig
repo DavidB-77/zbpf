@@ -726,7 +726,11 @@ pub const InvokeContext = struct {
     }
 };
 
-fn rentExemptMinimum(rent: sysvar_cache.Rent, data_len: usize) u64 {
+/// `pub` (2026-07-19, nonce-family conformance port): the durable-nonce
+/// Withdraw/InitializeNonceAccount handlers (`system_program.zig`) need this
+/// SAME `Rent::minimum_balance` formula -- reusing it here avoids a second,
+/// driftable copy of the identical calculation. No behavior change.
+pub fn rentExemptMinimum(rent: sysvar_cache.Rent, data_len: usize) u64 {
     // Agave: (DATA_SIZE + ACCOUNT_STORAGE_OVERHEAD) * lamports_per_byte_year * exemption_threshold
     const ACCOUNT_STORAGE_OVERHEAD: u64 = 128;
     // d28ii fix (2026-05-12): defensive overflow protection on the lamports math.

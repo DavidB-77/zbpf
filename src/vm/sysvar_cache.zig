@@ -127,6 +127,16 @@ pub const SYSVAR_LAST_RESTART_SLOT_ID: Pubkey32 = .{
     0xca, 0xb4, 0xc8, 0xf4, 0xf4, 0xf5, 0x1b, 0xad, 0x0f, 0x98, 0x13, 0xb8,
     0x00, 0xd2, 0x89, 0x47, 0x1f, 0xc0, 0x00, 0x00,
 };
+// SysvarRecentB1ockHashes11111111111111111111 (deprecated sysvar; still
+// consulted by System's durable-nonce instructions -- see
+// `solana-sdk-ids-3.1.0/src/lib.rs:96-98`'s `declare_id!`. Base58-decoded +
+// round-trip verified the same way as the other 7 constants above (2026-07-19,
+// nonce-family conformance port).
+pub const SYSVAR_RECENT_BLOCKHASHES_ID: Pubkey32 = .{
+    0x06, 0xa7, 0xd5, 0x17, 0x19, 0x2c, 0x56, 0x8e, 0xe0, 0x8a, 0x84, 0x5f,
+    0x73, 0xd2, 0x97, 0x88, 0xcf, 0x03, 0x5c, 0x31, 0x45, 0xb2, 0x1a, 0xb3,
+    0x44, 0xd8, 0x06, 0x2e, 0xa9, 0x40, 0x00, 0x00,
+};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Wire-format sizes (bytes on-chain, little-endian, bincode-encoded where noted).
@@ -150,6 +160,11 @@ pub const SLOT_HISTORY_SIZE: usize = 8 + SLOT_HISTORY_BITVEC_BLOCKS * 8 + 8;
 // StakeHistory: u64 length-prefix + up to 512 × (u64 epoch + u64×3 entry) = 8 + 512*32
 pub const STAKE_HISTORY_MAX_ENTRIES: usize = 512;
 pub const STAKE_HISTORY_MAX_SIZE: usize = 8 + STAKE_HISTORY_MAX_ENTRIES * 32;
+// RecentBlockhashes: u64 length-prefix (bincode Vec<Entry>) + up to 150 ×
+// Entry{blockhash: Hash(32), fee_calculator: FeeCalculator{lamports_per_signature: u64}}
+// = 8 + 150*40. MAX_ENTRIES per solana-sysvar-4.0.0/src/recent_blockhashes.rs:35.
+pub const RECENT_BLOCKHASHES_MAX_ENTRIES: usize = 150;
+pub const RECENT_BLOCKHASHES_MAX_SIZE: usize = 8 + RECENT_BLOCKHASHES_MAX_ENTRIES * 40;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Typed views. @prov:sysvar.wire-sizes
@@ -285,6 +300,14 @@ pub const EpochRewards = extern struct {
 
 pub const LastRestartSlot = extern struct { last_restart_slot: u64 };
 
+/// One `RecentBlockhashes` entry (solana-sysvar-4.0.0's `Entry`): a
+/// blockhash paired with the fee-per-signature charged against it.
+pub const RecentBlockhashesEntry = extern struct { blockhash: [32]u8, lamports_per_signature: u64 };
+
+pub const RecentBlockhashes = struct {
+    entries: []const RecentBlockhashesEntry,
+};
+
 // ──────────────────────────────────────────────────────────────────────────────
 // SysvarCache
 // ──────────────────────────────────────────────────────────────────────────────
@@ -313,6 +336,7 @@ pub const SysvarCache = struct {
     stake_history_bytes: ?[]u8 = null,
     epoch_rewards_bytes: ?[]u8 = null,
     last_restart_slot_bytes: ?[]u8 = null,
+    recent_blockhashes_bytes: ?[]u8 = null,
 
     // Typed views (decoded once, cached).
     clock_view: ?Clock = null,
@@ -325,6 +349,7 @@ pub const SysvarCache = struct {
     slot_history_bits: ?[]const u64 = null,
     slot_history_next: u64 = 0,
     stake_history_entries: ?[]const StakeHistoryEntry = null,
+    recent_blockhashes_entries: ?[]const RecentBlockhashesEntry = null,
 
     pub fn init(alloc: std.mem.Allocator) SysvarCache {
         return .{ .allocator = alloc };
@@ -392,8 +417,10 @@ pub const SysvarCache = struct {
         if (self.stake_history_bytes) |b| a.free(b);
         if (self.epoch_rewards_bytes) |b| a.free(b);
         if (self.last_restart_slot_bytes) |b| a.free(b);
+        if (self.recent_blockhashes_bytes) |b| a.free(b);
         if (self.slot_hashes_entries) |s| a.free(s);
         if (self.stake_history_entries) |s| a.free(s);
+        if (self.recent_blockhashes_entries) |s| a.free(s);
         self.* = .{ .allocator = a };
     }
 
@@ -463,6 +490,10 @@ pub const SysvarCache = struct {
         try self.populateOneTolerant(bank, "getStakeHistoryBytes", &self.stake_history_bytes, null);
         try self.populateOneTolerant(bank, "getEpochRewardsBytes", &self.epoch_rewards_bytes, EPOCH_REWARDS_SIZE);
         try self.populateOneTolerant(bank, "getLastRestartSlotBytes", &self.last_restart_slot_bytes, LAST_RESTART_SLOT_SIZE);
+        // Variable-length (bincode Vec<Entry>), same shape as SlotHashes/
+        // StakeHistory below -- no fixed expected_size (decodeRecentBlockhashes
+        // itself validates the u64 len-prefix + per-entry bounds).
+        try self.populateOneTolerant(bank, "getRecentBlockhashesBytes", &self.recent_blockhashes_bytes, null);
 
         // Decode views — each independent, matching fill_missing_entries'
         // per-sysvar `is_ok()` guard: a decode failure for one sysvar's
@@ -488,6 +519,13 @@ pub const SysvarCache = struct {
         if (self.stake_history_bytes) |b| {
             if (decodeStakeHistory(self.allocator, b)) |ents| {
                 self.stake_history_entries = ents;
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
+            }
+        }
+        if (self.recent_blockhashes_bytes) |b| {
+            if (decodeRecentBlockhashes(self.allocator, b)) |ents| {
+                self.recent_blockhashes_entries = ents;
             } else |err| {
                 if (err == error.OutOfMemory) return err;
             }
@@ -583,6 +621,22 @@ pub const SysvarCache = struct {
     }
     pub fn getLastRestartSlotBytes(self: *const SysvarCache) error{SysvarNotPopulated}![]const u8 {
         return self.last_restart_slot_bytes orelse error.SysvarNotPopulated;
+    }
+    /// Deprecated sysvar, still consulted by System's durable-nonce
+    /// instructions (Advance/Withdraw/InitializeNonceAccount) -- mirrors
+    /// Agave `SysvarCache::get_recent_blockhashes()` (program-runtime/src/
+    /// sysvar_cache.rs:187-192): `Ok(Arc<RecentBlockhashes>)` if populated,
+    /// `InstructionError::UnsupportedSysvar` (here: `error.SysvarNotPopulated`,
+    /// the vex-058 invariant) otherwise. NOT exposed via `getBytesByPubkey`
+    /// (SIMD-0127's `sol_get_sysvar` generic accessor has no RecentBlockhashes
+    /// arm in real Agave either -- same disclosed exclusion as SlotHistory,
+    /// see that getter's own KAT above).
+    pub fn getRecentBlockhashes(self: *const SysvarCache) error{SysvarNotPopulated}!RecentBlockhashes {
+        const e = self.recent_blockhashes_entries orelse return error.SysvarNotPopulated;
+        return .{ .entries = e };
+    }
+    pub fn getRecentBlockhashesBytes(self: *const SysvarCache) error{SysvarNotPopulated}![]const u8 {
+        return self.recent_blockhashes_bytes orelse error.SysvarNotPopulated;
     }
 
     /// SIMD-0127 generic accessor (`sol_get_sysvar`'s cache lookup). Returns
@@ -739,6 +793,25 @@ fn decodeStakeHistory(alloc: std.mem.Allocator, b: []const u8) SysvarError![]con
         out[i].effective = std.mem.readInt(u64, b[off + 8 ..][0..8], .little);
         out[i].activating = std.mem.readInt(u64, b[off + 16 ..][0..8], .little);
         out[i].deactivating = std.mem.readInt(u64, b[off + 24 ..][0..8], .little);
+    }
+    return out;
+}
+
+/// bincode `Vec<Entry>` (solana-sysvar-4.0.0's `RecentBlockhashes` derefs to
+/// this): u64 length-prefix + N × Entry{blockhash: Hash(32 bytes),
+/// fee_calculator: FeeCalculator{lamports_per_signature: u64}} = 8 + 40N.
+/// Same shape/precedent as `decodeStakeHistory`/`decodeSlotHashes` above.
+fn decodeRecentBlockhashes(alloc: std.mem.Allocator, b: []const u8) SysvarError![]const RecentBlockhashesEntry {
+    if (b.len < 8) return error.InvalidLayout;
+    const len = std.mem.readInt(u64, b[0..8], .little);
+    if (len > RECENT_BLOCKHASHES_MAX_ENTRIES) return error.InvalidLayout;
+    if (b.len < 8 + len * 40) return error.InvalidLayout;
+    const out = try alloc.alloc(RecentBlockhashesEntry, @intCast(len));
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        const off = 8 + i * 40;
+        @memcpy(&out[i].blockhash, b[off..][0..32]);
+        out[i].lamports_per_signature = std.mem.readInt(u64, b[off + 32 ..][0..8], .little);
     }
     return out;
 }

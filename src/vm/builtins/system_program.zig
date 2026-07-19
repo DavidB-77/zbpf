@@ -21,16 +21,23 @@
 //!    12  UpgradeNonceAccount
 //!    13  CreateAccountAllowPrefund (SIMD-0083 — gate dormant on testnet)
 //!
-//! ── Port status (this session) ────────────────────────────────────────────
-//!   • Full: 2 Transfer, 1 Assign, 8 Allocate (3 hottest non-create paths).
+//! ── Port status ────────────────────────────────────────────────────────────
+//!   • Full: 0/1/2/3/4/5/6/7/8/9/10/11/12/13 — every variant is now handled.
 //!   • Parser: full — every variant decodes its bincode payload.
-//!   • VariantPending: 4/5/6 only (Advance/Withdraw/Initialize) — return
-//!     module-prefixed `M9_System_VariantPending_<Name>`; they need a NonceEnv
-//!     the CPI InvokeContext doesn't carry (Tier-2 follow-up). Nonce
-//!     Authorize(7)+Upgrade(12) ARE handled (task#105 Tier-1: env-free ports of
-//!     native/nonce.zig, locked by KAT e5/e6). 3/9/10/11/13 are also fully
-//!     ported (WithSeed family + SIMD-0312). The parser layer decodes every
-//!     variant's bincode payload.
+//!   • Nonce family (2026-07-19, conformance-harness nonce port): 4/5/6
+//!     (Advance/Withdraw/InitializeNonceAccount) now carry the NonceEnv they
+//!     were missing (Tier-2 follow-up from task#105, closed) — derived
+//!     PURELY from `ctx.sysvar_cache` (RecentBlockhashes + Rent), the same
+//!     cache every other sysvar-consuming handler in this file already
+//!     reads (see CreateAccount's vex-058 Rent citation). No bank/replay_
+//!     stage plumbing was needed: the CPI InvokeContext already carries a
+//!     `*const SysvarCache`, and the conformance harness populates it
+//!     straight from the fixture's own accounts — see
+//!     `checkSysvarAccount`/`environmentRecentBlockhash`'s doc comments for
+//!     the exact Agave citations. Authorize(7)+Upgrade(12) were already
+//!     handled (task#105 Tier-1: env-free ports of native/nonce.zig, locked
+//!     by KAT e5/e6). 3/9/10/11/13 are also fully ported (WithSeed family +
+//!     SIMD-0312).
 //!
 //! ── SIMD inventory ────────────────────────────────────────────────────────
 //!   • SIMD-0083 (CreateAccountAllowPrefund) — variant 13. Gate dormant on
@@ -48,6 +55,7 @@ const InvokeContext = ic.InvokeContext;
 const Pubkey32 = ic.Pubkey32;
 const AccountView = ic.AccountView;
 const trace = @import("mod.zig").trace;
+const sysvar_cache_mod = @import("../sysvar_cache.zig");
 
 pub const COMPUTE_UNITS: u64 = 150;
 
@@ -84,6 +92,51 @@ pub const Error = error{
     M9_System_NonceUnauthorized,
     M9_System_MissingRequiredSignature,
     M9_System_InsufficientFunds,
+    // Nonce family (2026-07-19): `get_sysvar_with_account_check`'s OWN
+    // sysvar-cache lookup (`SysvarCache::get_recent_blockhashes()`/
+    // `get_rent()`) failing because the fixture's account list carries no
+    // (positive-lamports) account at the sysvar's well-known pubkey --
+    // Agave's `InstructionError::UnsupportedSysvar` (program-runtime/src/
+    // sysvar_cache.rs:187-192/156-158). DISTINCT from
+    // `M9_System_NonceNoRecentBlockhashes` (Custom(6)): that one fires when
+    // the sysvar IS populated but its own entry list is empty; this one
+    // fires when the sysvar isn't in the cache at all. See
+    // `checkSysvarAccount`'s doc comment for the positional-identity check
+    // that runs BEFORE this (mismatch there is `M9_System_InvalidArgument`,
+    // not this).
+    M9_System_NonceSysvarUnavailable,
+    // Nonce family (2026-07-19): the plain builtin `InstructionError::
+    // InsufficientFunds` (ordinal 5) that Withdraw/InitializeNonceAccount's
+    // OWN balance checks raise directly (system_instruction.rs:21-23's
+    // `checked_add` overflow guard, :114-121's uninitialized-balance check,
+    // :139-148's partial-withdrawal rent-floor check, :181-188's
+    // initialize rent-exempt check) -- a COMPLETELY DIFFERENT real Agave
+    // condition from `M9_System_InsufficientFunds` above (which is
+    // `transfer_verified`'s `SystemError::ResultWithNegativeLamports`,
+    // Custom(1)). Do not conflate the two; see this file's own
+    // `native_error_map.zig` mapping for the exact ordinal split (mirrors
+    // the same distinction `M9_Vote_InsufficientFunds` already draws for
+    // Vote's analogous plain-ordinal case).
+    M9_System_NonceInsufficientFunds,
+    // Nonce family (2026-07-19): `BorrowedInstructionAccount::set_state`
+    // (transaction-context/src/instruction_accounts.rs:259-268) does NOT
+    // resize the account -- if the new state's bincode-serialized size
+    // exceeds the account's CURRENT data length, it returns
+    // `InstructionError::AccountDataTooSmall` (ordinal 4) directly, without
+    // ever attempting the write. This is DISTINCT from a genuine decode
+    // failure (`InvalidAccountData`, ordinal 3) -- `encodeNonceState`'s own
+    // `out.len < NONCE_STATE_SERIALIZED_SIZE` guard used to return the
+    // latter for this exact condition. Reachable in practice: a nonce
+    // account can be validly `Uninitialized` with as few as 8 bytes of data
+    // (see `decodeNonceState`'s own doc comment on bincode's variable-length
+    // enum encoding) -- `InitializeNonceAccount` on such an account
+    // successfully passes every precondition, then tries to write the full
+    // 80-byte `Current(Initialized(..))` record into that 8-byte buffer.
+    // Byte-verified against system/0a3ee5bd0bcbba3b837cba6d46836509be7e2d54_
+    // 533761.fix (accounts[0].data = 8 bytes, `\x01\x00\x00\x00\x00\x00\x00
+    // \x00` = Current+Uninitialized; expected result=5 AccountDataTooSmall,
+    // Vexor previously returned result=4 InvalidAccountData).
+    M9_System_AccountDataTooSmall,
     M9_System_VariantPending_CreateAccount,
     M9_System_VariantPending_CreateAccountWithSeed,
     M9_System_VariantPending_AdvanceNonceAccount,
@@ -341,28 +394,28 @@ pub fn execute(ctx: *InvokeContext, ix_data: []const u8) Error!void {
         .allocate_with_seed => |a| executeAllocateWithSeed(ctx, &a.base, a.seed, a.space, a.owner),
         .assign_with_seed => |a| executeAssignWithSeed(ctx, &a.base, a.seed, a.owner),
         .transfer_with_seed => |t| executeTransferWithSeed(ctx, t.from_seed, &t.from_owner, t.lamports),
-        // Nonce ops — env-dependence split (task#105 Tier-1, 2026-06-21):
-        //   • Authorize(7) + Upgrade(12) are NOW handled on the CPI path. A
-        //     RULE#15 behavior-extractor confirmed they touch NO environment
-        //     state — Agave's Versions::authorize takes only signers + the new
-        //     authority, and Versions::upgrade reads only the account's own
-        //     stored durable_nonce (no recent_blockhash / lamports_per_signature
-        //     / rent). They are byte-faithful ports of native/nonce.zig
-        //     execAuthorizeNonce/execUpgradeNonce (the differential KAT e5/e6
-        //     proves it), with Upgrade's owner==System check mirrored from the
-        //     PROCESSOR (native/system_v2.execUpgradeNonce, Agave
+        // Nonce ops (task#105 Tier-1, 2026-06-21 + Tier-2, 2026-07-19 — ALL
+        // SIX now handled on the CPI path):
+        //   • Authorize(7) + Upgrade(12): env-free (Versions::authorize/
+        //     upgrade touch only the account's own bytes + the signer set).
+        //     Byte-faithful ports of native/nonce.zig execAuthorizeNonce/
+        //     execUpgradeNonce (differential KAT e5/e6), Upgrade's
+        //     owner==System check mirrored from the PROCESSOR (Agave
         //     system_processor.rs:476-478) since the inner handler omits it.
-        //   • Advance(4)/Withdraw(5)/Initialize(6) remain documented-fail: they
-        //     require a NonceEnv (recent_blockhash + lamports_per_signature from
-        //     the bank's blockhash queue + a rent-minimum fn) that the CPI
-        //     InvokeContext does not carry — identical posture to
-        //     v2_dispatch.fallbackSystem, which leaves nonce_env null so they
-        //     fail loudly rather than commit a garbage blockhash. NonceEnv
-        //     plumbing into the CPI path is a separate Tier-2 follow-up. The
-        //     TOP-LEVEL path (replay_stage) wires the real env for all five.
-        .advance_nonce_account => error.M9_System_VariantPending_AdvanceNonceAccount,
-        .withdraw_nonce_account => error.M9_System_VariantPending_WithdrawNonceAccount,
-        .initialize_nonce_account => error.M9_System_VariantPending_InitializeNonceAccount,
+        //   • Advance(4)/Withdraw(5)/Initialize(6): the previously-missing
+        //     NonceEnv (recent_blockhash + lamports_per_signature + a
+        //     rent-minimum fn) is now derived straight from
+        //     `ctx.sysvar_cache` (RecentBlockhashes + Rent) -- the SAME cache
+        //     every other sysvar consumer in this file already reads (vex-058
+        //     precedent), populated by whichever embedder wires
+        //     `ctx.sysvar_cache` (the conformance harness's
+        //     `FixtureSysvarBank`, or replay_stage's real bank-backed
+        //     populate). No separate NonceEnv plumbing needed after all — see
+        //     `checkSysvarAccount`/`environmentRecentBlockhash`'s doc
+        //     comments for the exact Agave citations these three mirror.
+        .advance_nonce_account => executeAdvanceNonce(ctx),
+        .withdraw_nonce_account => |lamports| executeWithdrawNonce(ctx, lamports),
+        .initialize_nonce_account => |authorized| executeInitializeNonce(ctx, authorized),
         .authorize_nonce_account => |new_authority| executeAuthorizeNonce(ctx, new_authority),
         .upgrade_nonce_account => executeUpgradeNonce(ctx),
         // PR-5m (2026-05-18): SIMD-0312 wire into BPF CPI dispatch.
@@ -1021,12 +1074,46 @@ fn decodeNonceState(data: []const u8) Error!NonceVersions {
     };
 }
 
-/// Encode `vsv` into exactly 80 bytes (in place). Mirrors native/nonce.zig
-/// encodeNonceState: the buffer is fully zeroed first so trailing/unused bytes
-/// are deterministic (Agave bincode writes a fixed 80-byte record).
+/// Encode `vsv` in place, writing ONLY as many bytes as bincode's own
+/// variable-length encoding actually produces for THIS variant (8 bytes for
+/// `.uninitialized` -- just the two u32 tags, no `Data` payload; 80 for
+/// `.initialized`) -- mirroring `BorrowedInstructionAccount::set_state`
+/// (transaction-context/src/instruction_accounts.rs:259-268) EXACTLY:
+/// `bincode::serialize_into(&mut *data, state)` writes only the serialized
+/// bytes into the FRONT of the existing data slice and leaves any remaining
+/// trailing bytes of that slice completely UNTOUCHED (stale) -- it does NOT
+/// zero the whole buffer first.
+///
+/// Conformance nonce-family port (2026-07-19): this function used to
+/// `@memset` the full 80-byte destination to zero before writing (the
+/// reference `native/nonce.zig`'s own doc comment claims "Agave bincode
+/// writes a fixed 80-byte record", which is wrong for the `.uninitialized`
+/// case -- that variant's bincode size genuinely is 8 bytes, not 80,
+/// mirroring `decodeNonceState`'s own "variable-length, not fixed-80-byte"
+/// finding for the DECODE side). Dormant for AuthorizeNonceAccount/
+/// UpgradeNonceAccount/AdvanceNonceAccount/InitializeNonceAccount (all four
+/// only ever WRITE `.initialized`, so all 80 bytes get real content anyway
+/// -- zeroing first is harmless there). Only `WithdrawNonceAccount`'s
+/// close-the-account branch writes `.uninitialized` into what is almost
+/// always an 80-byte-or-larger buffer, which exposed it: byte-verified
+/// against system/42b955fa3e1b7a555784581ed29936e9d9adf6de_533761.fix
+/// (closing Withdraw on an 80-byte Initialized nonce account) -- expected
+/// `modified_accounts[0].data` keeps bytes[8..80] as the OLD
+/// authority/durable_nonce/lamports_per_signature verbatim (only
+/// bytes[0..8] change, to ver=Current/state=Uninitialized), while the
+/// pre-fix zeroing wiped those 72 bytes to zero, a real, byte-level
+/// divergence despite `result=0` matching on both sides.
 fn encodeNonceState(vsv: NonceVersions, out: []u8) Error!void {
-    if (out.len < NONCE_STATE_SERIALIZED_SIZE) return error.M9_System_InvalidAccountData;
-    @memset(out[0..NONCE_STATE_SERIALIZED_SIZE], 0);
+    // `set_state`'s own "does the account have room" gate -- see this fn's
+    // module-level doc comment / the `M9_System_AccountDataTooSmall` error
+    // doc comment for the exact Agave citation and the fixture this was
+    // found from. NOT a decode-failure ordinal. Sized per-variant, same as
+    // the write below (`bincode::serialized_size(state)` is variant-aware).
+    const serialized_size: usize = switch (vsv.inner) {
+        .uninitialized => 8,
+        .initialized => NONCE_STATE_SERIALIZED_SIZE,
+    };
+    if (out.len < serialized_size) return error.M9_System_AccountDataTooSmall;
     std.mem.writeInt(u32, out[0..4], @intFromEnum(vsv.version), .little);
     std.mem.writeInt(u32, out[4..8], @intFromEnum(std.meta.activeTag(vsv.inner)), .little);
     switch (vsv.inner) {
@@ -1049,6 +1136,497 @@ fn durableNonceFromHash(blockhash: *const [32]u8) [32]u8 {
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return out;
+}
+
+// ── Nonce environment (recent blockhash + rent) ────────────────────────────
+// task#105 Tier-2 (2026-07-19). Mirrors Agave's `get_sysvar_with_account_
+// check` (program-runtime/src/sysvar_cache.rs:284-297) + the harness-level
+// `environment_config.blockhash` derivation (svm/src/conformance/setup.rs:
+// 143-151, `recent_blockhash()`) — see this port's own investigation notes
+// for the full chain. Both read `ctx.sysvar_cache`, never a separate
+// bank/replay_stage-only side channel.
+
+/// Mirrors `get_sysvar_with_account_check::check_sysvar_account::<T>`
+/// (program-runtime/src/sysvar_cache.rs:287-297): the account at this
+/// instruction's account-index `idx` must carry `expected_id` as its OWN
+/// pubkey — a POSITIONAL identity check, independent of whether the sysvar
+/// cache itself has this sysvar populated (that is a separate failure,
+/// `M9_System_NonceSysvarUnavailable`, raised by the caller after this
+/// succeeds). An out-of-range `idx` mirrors the same
+/// `get_key_of_instruction_account` -> `InstructionError::MissingAccount`
+/// chain every other account-index access in this file already goes
+/// through (`M9_System_NotEnoughAccounts`/`AccountIndexOutOfBounds`, both
+/// map to the same ordinal — see native_error_map.zig's suffix table).
+fn checkSysvarAccount(ctx: *InvokeContext, frame: anytype, idx: usize, expected_id: *const Pubkey32) Error!void {
+    if (idx >= frame.account_indices.len) return error.M9_System_NotEnoughAccounts;
+    const aidx = frame.account_indices[idx];
+    if (aidx >= ctx.tx.accounts.len) return error.M9_System_AccountIndexOutOfBounds;
+    if (!std.mem.eql(u8, &ctx.tx.accounts[aidx].pubkey, expected_id)) {
+        return error.M9_System_InvalidArgument;
+    }
+}
+
+/// Mirrors Agave's `environment_config.blockhash` /
+/// `.blockhash_lamports_per_signature` as the conformance harness derives
+/// them (svm/src/conformance/setup.rs `recent_blockhash()`): the LAST entry
+/// of the RecentBlockhashes sysvar's own entry list, or an all-zero
+/// hash + 0 lamports-per-signature if the sysvar is unpopulated OR its
+/// entry list is empty (`.unwrap_or_default()`). This is the value
+/// `DurableNonce::from_blockhash` is always derived from in
+/// Advance/Withdraw/InitializeNonceAccount — NOT the transaction's own
+/// `recent_blockhash` field, and NOT necessarily the same call that raised
+/// `NonceNoRecentBlockhashes` above (that check already guarantees
+/// non-empty by the time this runs for Advance/Initialize; Withdraw never
+/// makes that guarantee, so this function's own empty-list fallback still
+/// matters there).
+fn environmentRecentBlockhash(ctx: *InvokeContext) struct { blockhash: [32]u8, lamports_per_signature: u64 } {
+    const rb = ctx.sysvar_cache.getRecentBlockhashes() catch return .{
+        .blockhash = std.mem.zeroes([32]u8),
+        .lamports_per_signature = 0,
+    };
+    if (rb.entries.len == 0) return .{
+        .blockhash = std.mem.zeroes([32]u8),
+        .lamports_per_signature = 0,
+    };
+    const last = rb.entries[rb.entries.len - 1];
+    return .{ .blockhash = last.blockhash, .lamports_per_signature = last.lamports_per_signature };
+}
+
+// ── Handler: AdvanceNonceAccount (variant 4) ───────────────────────────────
+// Mirrors Agave system_processor.rs:410-427 (AdvanceNonceAccount arm) +
+// system_instruction.rs:25-78 (advance_nonce_account).
+//
+// Accounts: [0] nonce account (writable), [1] RecentBlockhashes sysvar
+// (checked by pubkey, NOT touched otherwise besides the emptiness gate).
+//
+// Check order (consensus-critical):
+//   count(1) → RecentBlockhashes account-check(idx 1) → cache-populated? →
+//   is_empty?Custom(6) → writable → decode → uninitialized?fail →
+//   authority signed? → next_durable==stored?Custom(7) → write (ALWAYS
+//   `Current`, per `Versions::new` — see its own doc comment; unlike
+//   Authorize/Upgrade, Advance never preserves a Legacy tag).
+fn executeAdvanceNonce(ctx: *InvokeContext) Error!void {
+    const frame = ctx.currentFrame() orelse return error.M9_System_NoActiveFrame;
+    if (frame.account_indices.len < 1) return error.M9_System_NotEnoughAccounts;
+    const idx0 = frame.account_indices[0];
+    if (idx0 >= ctx.tx.accounts.len) return error.M9_System_AccountIndexOutOfBounds;
+
+    try checkSysvarAccount(ctx, frame, 1, &sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID);
+    const rb = ctx.sysvar_cache.getRecentBlockhashes() catch return error.M9_System_NonceSysvarUnavailable;
+    if (rb.entries.len == 0) return error.M9_System_NonceNoRecentBlockhashes;
+
+    const acct = &ctx.tx.accounts[idx0];
+    if (!acct.is_writable) return error.M9_System_InvalidArgument;
+
+    const vsv = try decodeNonceState(acct.data);
+    switch (vsv.inner) {
+        .uninitialized => return error.M9_System_InvalidAccountData,
+        .initialized => |nd| {
+            if (!frameSignerPresent(ctx, frame, &nd.authority))
+                return error.M9_System_MissingRequiredSignature;
+
+            const env = environmentRecentBlockhash(ctx);
+            const next_durable = durableNonceFromHash(&env.blockhash);
+            if (std.mem.eql(u8, &nd.durable_nonce, &next_durable))
+                return error.M9_System_NonceBlockhashNotExpired;
+
+            const new_data = NonceData{
+                .authority = nd.authority,
+                .durable_nonce = next_durable,
+                .lamports_per_signature = env.lamports_per_signature,
+            };
+            // Versions::new(state) is ALWAYS Current — see its own doc comment.
+            const new_vsv = NonceVersions{ .version = .current, .inner = .{ .initialized = new_data } };
+            // `set_state` -> `get_data_mut` -> `can_data_be_changed` -- the
+            // SAME ownership gate `executeAuthorizeNonce` already applies at
+            // its own write site (see that fn's doc comment for the full
+            // citation). Positioned here, immediately before the write, NOT
+            // upfront alongside the `is_writable` check (that one is a
+            // DIFFERENT precondition of the SAME processor-level check that
+            // fires earlier in real Agave; this one belongs to `set_state`
+            // itself). Byte-verified: system/7894a1bcc10b16cda3442e90f43ba64
+            // 7ccf48c94_3157987.fix (AdvanceNonceAccount on a foreign-owned,
+            // writable, correctly Initialized+signed nonce account) expected
+            // `ExternalAccountDataModified`; Vexor previously wrote the new
+            // state unconditionally.
+            if (!std.mem.eql(u8, &acct.owner, &SYSTEM_PROGRAM_ID))
+                return error.M9_System_ExternalAccountDataModified;
+            try encodeNonceState(new_vsv, acct.data);
+        },
+    }
+}
+
+// ── Handler: WithdrawNonceAccount (variant 5) ──────────────────────────────
+// Mirrors Agave system_processor.rs:428-447 (WithdrawNonceAccount arm) +
+// system_instruction.rs:80-161 (withdraw_nonce_account).
+//
+// Accounts: [0] nonce account (writable), [1] destination (writable),
+// [2] RecentBlockhashes sysvar (checked; UNLIKE Advance/Initialize, Withdraw
+// never inspects emptiness — only the positional identity + cache-populated
+// checks apply), [3] Rent sysvar (checked; ALWAYS fetched, even when the
+// eventual branch taken doesn't need it — matches Agave's own unconditional
+// fetch order in the match arm, before `withdraw_nonce_account` even runs).
+fn executeWithdrawNonce(ctx: *InvokeContext, requested_lamports: u64) Error!void {
+    const frame = ctx.currentFrame() orelse return error.M9_System_NoActiveFrame;
+    if (frame.account_indices.len < 2) return error.M9_System_NotEnoughAccounts;
+    const from_idx = frame.account_indices[0];
+    const to_idx = frame.account_indices[1];
+    if (from_idx >= ctx.tx.accounts.len or to_idx >= ctx.tx.accounts.len)
+        return error.M9_System_AccountIndexOutOfBounds;
+
+    try checkSysvarAccount(ctx, frame, 2, &sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID);
+    _ = ctx.sysvar_cache.getRecentBlockhashes() catch return error.M9_System_NonceSysvarUnavailable;
+
+    try checkSysvarAccount(ctx, frame, 3, &sysvar_cache_mod.SYSVAR_RENT_ID);
+    const rent = ctx.sysvar_cache.getRent() catch return error.M9_System_NonceSysvarUnavailable;
+
+    const from = &ctx.tx.accounts[from_idx];
+    if (!from.is_writable) return error.M9_System_InvalidArgument;
+
+    const vsv = try decodeNonceState(from.data);
+    switch (vsv.inner) {
+        .uninitialized => {
+            // system_instruction.rs:113-124 — no stored authority; the nonce
+            // account's OWN key must have signed.
+            if (requested_lamports > from.lamports) return error.M9_System_NonceInsufficientFunds;
+            if (!frameSignerPresent(ctx, frame, &from.pubkey))
+                return error.M9_System_MissingRequiredSignature;
+        },
+        .initialized => |nd| {
+            if (requested_lamports == from.lamports) {
+                // Closing the account (rs:126-136): durable nonce must not
+                // match the current environment blockhash's derived nonce,
+                // authority must sign, THEN reset to Uninitialized (still
+                // `Current` — Versions::new, same as Advance).
+                const env = environmentRecentBlockhash(ctx);
+                const durable_nonce = durableNonceFromHash(&env.blockhash);
+                if (std.mem.eql(u8, &nd.durable_nonce, &durable_nonce))
+                    return error.M9_System_NonceBlockhashNotExpired;
+                if (!frameSignerPresent(ctx, frame, &nd.authority))
+                    return error.M9_System_MissingRequiredSignature;
+                const new_vsv = NonceVersions{ .version = .current, .inner = .uninitialized };
+                // Same `set_state` -> `can_data_be_changed` ownership gate
+                // as Advance/Initialize's own write sites (see
+                // `executeAdvanceNonce`'s doc comment on this check for the
+                // full citation). Reached from `M9_System_ExternalAccount
+                // LamportSpend` being the WRONG failure surface pre-fix:
+                // without this check, the close-write succeeded
+                // unconditionally and the foreign-owner condition was only
+                // (mis-)caught later, at the lamport-debit step below, via
+                // `setLamports`'s OWN unrelated ownership check -- the
+                // right ballpark, wrong precise ordinal, reached the wrong
+                // way. Byte-verified: system/3125b8e9ce8f1dadfc507489687b55
+                // 1a49c91879_3246859.fix.
+                if (!std.mem.eql(u8, &from.owner, &SYSTEM_PROGRAM_ID))
+                    return error.M9_System_ExternalAccountDataModified;
+                try encodeNonceState(new_vsv, from.data);
+            } else {
+                // Partial withdrawal (rs:138-151): must leave enough for
+                // rent-exemption at the CURRENT data length.
+                const min_balance = ic.rentExemptMinimum(rent, from.data.len);
+                const required = std.math.add(u64, requested_lamports, min_balance) catch
+                    return error.M9_System_NonceInsufficientFunds;
+                if (required > from.lamports) return error.M9_System_NonceInsufficientFunds;
+                if (!frameSignerPresent(ctx, frame, &nd.authority))
+                    return error.M9_System_MissingRequiredSignature;
+            }
+        },
+    }
+
+    // rs:155-159 — `from.checked_sub_lamports` then `to.checked_add_lamports`,
+    // both of which internally funnel through the SAME `set_lamports` every
+    // other lamport mutation in this file uses (see `setLamports`'s own doc
+    // comment) — sequential, `from` fully committed before `to` is even
+    // borrowed. When `from` and `to` alias the same transaction account (a
+    // nonce account closing to itself), `ctx.tx.accounts[from_idx]` and
+    // `[to_idx]` are the SAME slice element, so the debit-then-credit
+    // sequence nets back to the original balance exactly as Agave's own
+    // aliased-account borrow does — no separate self-transfer guard needed.
+    const new_from = std.math.sub(u64, from.lamports, requested_lamports) catch
+        return error.M9_System_ArithmeticOverflow;
+    try setLamports(from, new_from);
+    const to = &ctx.tx.accounts[to_idx];
+    const new_to = std.math.add(u64, to.lamports, requested_lamports) catch
+        return error.M9_System_ArithmeticOverflow;
+    try setLamports(to, new_to);
+}
+
+// ── Handler: InitializeNonceAccount (variant 6) ────────────────────────────
+// Mirrors Agave system_processor.rs:448-467 (InitializeNonceAccount arm) +
+// system_instruction.rs:163-211 (initialize_nonce_account).
+//
+// Accounts: [0] nonce account (writable), [1] RecentBlockhashes sysvar
+// (checked + emptiness gate, same as Advance), [2] Rent sysvar (checked).
+fn executeInitializeNonce(ctx: *InvokeContext, authorized: Pubkey32) Error!void {
+    const frame = ctx.currentFrame() orelse return error.M9_System_NoActiveFrame;
+    if (frame.account_indices.len < 1) return error.M9_System_NotEnoughAccounts;
+    const idx0 = frame.account_indices[0];
+    if (idx0 >= ctx.tx.accounts.len) return error.M9_System_AccountIndexOutOfBounds;
+
+    try checkSysvarAccount(ctx, frame, 1, &sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID);
+    const rb = ctx.sysvar_cache.getRecentBlockhashes() catch return error.M9_System_NonceSysvarUnavailable;
+    if (rb.entries.len == 0) return error.M9_System_NonceNoRecentBlockhashes;
+
+    try checkSysvarAccount(ctx, frame, 2, &sysvar_cache_mod.SYSVAR_RENT_ID);
+    const rent = ctx.sysvar_cache.getRent() catch return error.M9_System_NonceSysvarUnavailable;
+
+    const acct = &ctx.tx.accounts[idx0];
+    // initialize_nonce_account's OWN writable check (system_instruction.rs:
+    // 169-176) runs AFTER both sysvar fetches above — matches the real
+    // processor's call order (both get_sysvar_with_account_check calls
+    // happen in the match arm BEFORE initialize_nonce_account is invoked).
+    if (!acct.is_writable) return error.M9_System_InvalidArgument;
+
+    const vsv = try decodeNonceState(acct.data);
+    switch (vsv.inner) {
+        // "already initialized" -- system_instruction.rs:202-209 — reuses
+        // the plain decode-failure ordinal, NOT a Custom code.
+        .initialized => return error.M9_System_InvalidAccountData,
+        .uninitialized => {
+            const min_balance = ic.rentExemptMinimum(rent, acct.data.len);
+            if (acct.lamports < min_balance) return error.M9_System_NonceInsufficientFunds;
+
+            const env = environmentRecentBlockhash(ctx);
+            const durable_nonce = durableNonceFromHash(&env.blockhash);
+            const new_data = NonceData{
+                .authority = authorized,
+                .durable_nonce = durable_nonce,
+                .lamports_per_signature = env.lamports_per_signature,
+            };
+            // Versions::new(state) is ALWAYS Current (fresh nonce accounts
+            // are never initialized as Legacy).
+            const new_vsv = NonceVersions{ .version = .current, .inner = .{ .initialized = new_data } };
+            // Same `set_state` -> `can_data_be_changed` ownership gate as
+            // Advance/Withdraw's own write sites (see
+            // `executeAdvanceNonce`'s doc comment on this check).
+            if (!std.mem.eql(u8, &acct.owner, &SYSTEM_PROGRAM_ID))
+                return error.M9_System_ExternalAccountDataModified;
+            try encodeNonceState(new_vsv, acct.data);
+        },
+    }
+}
+
+test "M9 system: AdvanceNonceAccount happy path derives the next durable nonce from ctx.sysvar_cache" {
+    const t = std.testing;
+    const authority: Pubkey32 = [_]u8{0x11} ** 32;
+    const old_durable: Pubkey32 = [_]u8{0xAA} ** 32; // must differ from the derived next nonce.
+    var data: [80]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little); // version = current
+    std.mem.writeInt(u32, data[4..8], 1, .little); // state = initialized
+    @memcpy(data[8..40], &authority);
+    @memcpy(data[40..72], &old_durable);
+    std.mem.writeInt(u64, data[72..80], 5000, .little);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1, .data_len = 80, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = authority, .lamports = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data);
+
+    const new_blockhash: [32]u8 = [_]u8{0x77} ** 32;
+    const entries = try t.allocator.dupe(sysvar_cache_mod.RecentBlockhashesEntry, &[_]sysvar_cache_mod.RecentBlockhashesEntry{.{ .blockhash = new_blockhash, .lamports_per_signature = 9000 }});
+    h.cache.recent_blockhashes_entries = entries;
+
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var ix_data: [4]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 4, .little); // AdvanceNonceAccount
+    try execute(h.ctx, &ix_data);
+
+    const post = h.ctx.tx.accounts[0].data;
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, post[0..4], .little)); // still Current
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, post[4..8], .little)); // still Initialized
+    try t.expectEqualSlices(u8, &authority, post[8..40]); // authority unchanged
+    const expected_next = durableNonceFromHash(&new_blockhash);
+    try t.expectEqualSlices(u8, &expected_next, post[40..72]);
+    try t.expectEqual(@as(u64, 9000), std.mem.readInt(u64, post[72..80], .little));
+}
+
+test "M9 system: AdvanceNonceAccount REJECTS a foreign-owned account with ExternalAccountDataModified (set_state's own ownership gate)" {
+    // Byte-verified against system/7894a1bcc10b16cda3442e90f43ba647ccf48c94_
+    // 3157987.fix: a writable, correctly Initialized+signed nonce account
+    // owned by some OTHER program must still be rejected at the WRITE step,
+    // not silently advanced.
+    const t = std.testing;
+    const authority: Pubkey32 = [_]u8{0x22} ** 32;
+    const old_durable: Pubkey32 = [_]u8{0xBB} ** 32;
+    var not_system: Pubkey32 = std.mem.zeroes(Pubkey32);
+    not_system[0] = 0x77;
+    var data: [80]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little);
+    std.mem.writeInt(u32, data[4..8], 1, .little);
+    @memcpy(data[8..40], &authority);
+    @memcpy(data[40..72], &old_durable);
+    std.mem.writeInt(u64, data[72..80], 5000, .little);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1, .data_len = 80, .owner = not_system, .is_writable = true, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = authority, .lamports = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    });
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data);
+
+    const entries = try t.allocator.dupe(sysvar_cache_mod.RecentBlockhashesEntry, &[_]sysvar_cache_mod.RecentBlockhashesEntry{.{ .blockhash = [_]u8{0x77} ** 32, .lamports_per_signature = 9000 }});
+    h.cache.recent_blockhashes_entries = entries;
+
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var ix_data: [4]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 4, .little);
+    try t.expectError(error.M9_System_ExternalAccountDataModified, execute(h.ctx, &ix_data));
+    try t.expectEqualSlices(u8, &old_durable, h.ctx.tx.accounts[0].data[40..72]); // unchanged
+}
+
+test "M9 system: AdvanceNonceAccount with no RecentBlockhashes entries in ctx.sysvar_cache returns Custom(6) NonceNoRecentBlockhashes" {
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1, .data_len = 80, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+    });
+    defer h.deinit();
+    const entries = try t.allocator.dupe(sysvar_cache_mod.RecentBlockhashesEntry, &[_]sysvar_cache_mod.RecentBlockhashesEntry{});
+    h.cache.recent_blockhashes_entries = entries; // populated, but EMPTY.
+
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var ix_data: [4]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 4, .little);
+    try t.expectError(error.M9_System_NonceNoRecentBlockhashes, execute(h.ctx, &ix_data));
+}
+
+test "M9 system: AdvanceNonceAccount with the WRONG account at the RecentBlockhashes position returns InvalidArgument (positional-identity check)" {
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1, .data_len = 80, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = [_]u8{0x99} ** 32, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false }, // NOT the sysvar.
+    });
+    defer h.deinit();
+
+    try h.pushFrame(0, &.{ 0, 1 });
+    defer h.popFrame();
+
+    var ix_data: [4]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 4, .little);
+    try t.expectError(error.M9_System_InvalidArgument, execute(h.ctx, &ix_data));
+}
+
+test "M9 system: WithdrawNonceAccount close branch leaves bytes[8..80] UNTOUCHED (set_state does not zero the whole buffer, only writes what bincode actually serializes)" {
+    // Regression lock for the zeroing bug found via system/42b955fa3e1b7a55
+    // 5784581ed29936e9d9adf6de_533761.fix -- see encodeNonceState's own doc
+    // comment for the full citation.
+    const t = std.testing;
+    const authority: Pubkey32 = [_]u8{0x33} ** 32;
+    const old_durable: Pubkey32 = [_]u8{0xCC} ** 32;
+    var data: [80]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 1, .little);
+    std.mem.writeInt(u32, data[4..8], 1, .little);
+    @memcpy(data[8..40], &authority);
+    @memcpy(data[40..72], &old_durable);
+    std.mem.writeInt(u64, data[72..80], 5000, .little);
+
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1_000, .data_len = 80, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false }, // [0] nonce
+        .{ .pubkey = [_]u8{0x02} ** 32, .lamports = 500, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false }, // [1] dest
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false }, // [2]
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RENT_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false }, // [3]
+        .{ .pubkey = authority, .lamports = 0, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = true }, // [4]
+    });
+    defer h.deinit();
+    @memcpy(h.ctx.tx.accounts[0].data, &data);
+
+    const entries = try t.allocator.dupe(sysvar_cache_mod.RecentBlockhashesEntry, &[_]sysvar_cache_mod.RecentBlockhashesEntry{.{ .blockhash = [_]u8{0x77} ** 32, .lamports_per_signature = 9000 }});
+    h.cache.recent_blockhashes_entries = entries;
+    h.cache.rent_view = sysvar_cache_mod.Rent{ .lamports_per_byte_year = 3480, .exemption_threshold = 2.0, .burn_percent = 50 };
+
+    try h.pushFrame(0, &.{ 0, 1, 2, 3, 4 });
+    defer h.popFrame();
+
+    var ix_data: [4 + 8]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 5, .little); // WithdrawNonceAccount
+    std.mem.writeInt(u64, ix_data[4..12], 1_000, .little); // == from.lamports -> close branch
+
+    try execute(h.ctx, &ix_data);
+
+    const post = h.ctx.tx.accounts[0].data;
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, post[0..4], .little)); // Current
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, post[4..8], .little)); // Uninitialized
+    // The key regression assertion: the OLD authority/durable_nonce/
+    // lamports_per_signature bytes must survive verbatim, NOT be zeroed.
+    try t.expectEqualSlices(u8, &authority, post[8..40]);
+    try t.expectEqualSlices(u8, &old_durable, post[40..72]);
+    try t.expectEqual(@as(u64, 5000), std.mem.readInt(u64, post[72..80], .little));
+    try t.expectEqual(@as(u64, 0), h.ctx.tx.accounts[0].lamports);
+    try t.expectEqual(@as(u64, 1_500), h.ctx.tx.accounts[1].lamports);
+}
+
+test "M9 system: InitializeNonceAccount on a valid-but-SHORT (8-byte) Uninitialized account returns AccountDataTooSmall, not InvalidAccountData" {
+    // Byte-verified against system/0a3ee5bd0bcbba3b837cba6d46836509be7e2d54_
+    // 533761.fix -- see M9_System_AccountDataTooSmall's own doc comment.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1_000_000_000, .data_len = 8, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RENT_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+    });
+    defer h.deinit();
+    // data is already zero-filled -> ver_tag=0 (legacy), state_tag=0 (uninitialized) -- decodes fine (8-byte minimum).
+
+    const entries = try t.allocator.dupe(sysvar_cache_mod.RecentBlockhashesEntry, &[_]sysvar_cache_mod.RecentBlockhashesEntry{.{ .blockhash = [_]u8{0x77} ** 32, .lamports_per_signature = 9000 }});
+    h.cache.recent_blockhashes_entries = entries;
+    h.cache.rent_view = sysvar_cache_mod.Rent{ .lamports_per_byte_year = 3480, .exemption_threshold = 2.0, .burn_percent = 50 };
+
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var authorized: Pubkey32 = std.mem.zeroes(Pubkey32);
+    authorized[0] = 0x44;
+    var ix_data: [4 + 32]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 6, .little); // InitializeNonceAccount
+    @memcpy(ix_data[4..36], &authorized);
+
+    try t.expectError(error.M9_System_AccountDataTooSmall, execute(h.ctx, &ix_data));
+    // Untouched on rejection.
+    try t.expectEqualSlices(u8, &([_]u8{0} ** 8), h.ctx.tx.accounts[0].data);
+}
+
+test "M9 system: InitializeNonceAccount happy path writes Current+Initialized using ctx.sysvar_cache's RecentBlockhashes + Rent" {
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 1_000, &.{
+        .{ .pubkey = [_]u8{0x01} ** 32, .lamports = 1_000_000_000, .data_len = 80, .owner = SYSTEM_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RECENT_BLOCKHASHES_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+        .{ .pubkey = sysvar_cache_mod.SYSVAR_RENT_ID, .lamports = 1, .owner = SYSTEM_PROGRAM_ID, .is_writable = false, .is_signer = false },
+    });
+    defer h.deinit();
+
+    const blockhash: [32]u8 = [_]u8{0x88} ** 32;
+    const entries = try t.allocator.dupe(sysvar_cache_mod.RecentBlockhashesEntry, &[_]sysvar_cache_mod.RecentBlockhashesEntry{.{ .blockhash = blockhash, .lamports_per_signature = 7777 }});
+    h.cache.recent_blockhashes_entries = entries;
+    h.cache.rent_view = sysvar_cache_mod.Rent{ .lamports_per_byte_year = 3480, .exemption_threshold = 2.0, .burn_percent = 50 };
+
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var authorized: Pubkey32 = std.mem.zeroes(Pubkey32);
+    authorized[0] = 0x55;
+    var ix_data: [4 + 32]u8 = undefined;
+    std.mem.writeInt(u32, ix_data[0..4], 6, .little); // InitializeNonceAccount
+    @memcpy(ix_data[4..36], &authorized);
+
+    try execute(h.ctx, &ix_data);
+
+    const post = h.ctx.tx.accounts[0].data;
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, post[0..4], .little)); // Current
+    try t.expectEqual(@as(u32, 1), std.mem.readInt(u32, post[4..8], .little)); // Initialized
+    try t.expectEqualSlices(u8, &authorized, post[8..40]);
+    const expected_nonce = durableNonceFromHash(&blockhash);
+    try t.expectEqualSlices(u8, &expected_nonce, post[40..72]);
+    try t.expectEqual(@as(u64, 7777), std.mem.readInt(u64, post[72..80], .little));
 }
 
 // ── Handler: AuthorizeNonceAccount (variant 7) ─────────────────────────────
