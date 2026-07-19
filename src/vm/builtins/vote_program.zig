@@ -110,14 +110,70 @@
 //! Real Agave's dispatch layer validates that the specific ACCOUNT supplied
 //! at a sysvar-account-check position (e.g. Clock at index 1 for Authorize)
 //! really is the canonical sysvar account (`get_sysvar_with_account_check`).
-//! This file reads Rent/EpochSchedule directly from `ctx.sysvar_cache`
-//! without that positional identity check — the SAME simplification
+//! This file reads EpochSchedule directly from `ctx.sysvar_cache` without
+//! that positional identity check — the SAME simplification
 //! `stake_program.zig`'s existing `ctx.sysvar_cache.getRent()` call sites
 //! already make (this is not a new shortcut invented for Vote), and
 //! `updateCommission`/`withdraw`/`initializeAccountV2` are correct to do
-//! this: real Agave's own `vote_processor.rs` reads their Clock/Rent
-//! straight from `sysvar_cache` too (no account-check variant used for
-//! those dispatch arms — verified directly, not assumed).
+//! this: real Agave's own `vote_processor.rs` reads their Clock/Rent (and,
+//! for `updateCommission`, EpochSchedule) straight from `sysvar_cache` too
+//! (no account-check variant used for those dispatch arms — verified
+//! directly, not assumed). `InitializeAccount` (tag 0, non-V2) is the ONE
+//! administrative arm that DOES use the account-check variant for both its
+//! sysvars — see the "InitializeAccount positional Rent/Clock check" fix
+//! note below for why this was a real gap, not covered by this paragraph.
+//!
+//! InitializeAccount positional Rent/Clock check (2026-07-18): real Agave's
+//! `InitializeAccount` arm (`vote_processor.rs:131-139`) is `let rent =
+//! get_sysvar_with_account_check::rent(..., 1)?;` THEN the rent-exemption
+//! check, THEN `let clock = get_sysvar_with_account_check::clock(..., 2)?;`
+//! — i.e. Rent at instruction-account position 1 and Clock at position 2
+//! are BOTH identity-checked against the real sysvar id, and a mismatch at
+//! either position raises `InstructionError::InvalidArgument` BEFORE the
+//! vote account's own data is ever touched (the rent-exemption check and
+//! the tag/`AccountAlreadyInitialized` decode both come after). This file
+//! previously pulled Rent/Clock straight from `ctx.sysvar_cache` with no
+//! positional check at all, so a fixture with the wrong account at position
+//! 1 or 2 fell through to the data-length/decode checks and wrongly
+//! surfaced `InvalidAccountData` instead of `InvalidArgument`. Fixed via
+//! `checkSysvarAccountAt` (the same helper `checkClockSysvarAccount` below
+//! is now built on), called at position 1 (Rent) before the rent-exemption
+//! check and at position 2 (Clock) before the tag/decode checks, matching
+//! Agave's exact ordering. Target fixtures (all previously `our_bug`,
+//! `InvalidAccountData` vs. expected `InvalidArgument`): `vote/
+//! 84576eb8a7d3dff4face276a382454cf9b89cd7e_3247128.fix`, `vote/
+//! d731b8c1e9926ca1d533f3a89d47ccd3457082d5_3247128.fix`, `vote/
+//! 5828775fcfa2164fe392921fd6dbe1a7473f4207_3247128.fix`, `vote/
+//! 02e8c3afcf445e827df8da8d22f5cae1a0de4bbe.fix`.
+//!
+//! Withdraw/AuthorizeWithSeed upfront account-count guard (2026-07-18): real
+//! Agave's `Withdraw` arm calls `instruction_context.check_number_of_
+//! instruction_accounts(2)?` (`vote_processor.rs:293`) and the
+//! `AuthorizeWithSeed` arm calls the same check with `3`
+//! (`vote_processor.rs:155-156`) — BOTH before touching the vote account's
+//! own state (Withdraw) or running the Clock-account check
+//! (AuthorizeWithSeed). A too-short account list raises
+//! `InstructionError::MissingAccount` immediately. This file's `withdraw`
+//! previously decoded the vote account's state first (surfacing
+//! `InvalidAccountData` on a too-short list whose lone account happens not
+//! to parse as a valid V1/V3/V4 tag) and `authorizeWithSeed` previously ran
+//! `checkClockSysvarAccount` first (surfacing `InvalidArgument` whenever
+//! position 1 exists but isn't really Clock, even with fewer than 3
+//! accounts total — Agave never reaches the Clock check in that case,
+//! having already failed on the count). Fixed by adding an explicit
+//! `frame.account_indices.len < N` guard (mapped by
+//! `vexor-conformance/native_error_map.zig`'s existing `NotEnoughAccounts`
+//! suffix entry to `InstructionError::MissingAccount`, ordinal 32 / wire
+//! result 33) at the top of both functions, and defensively at the top of
+//! `authorizeCheckedWithSeed` too (`vote_processor.rs:170`'s
+//! `check_number_of_instruction_accounts(4)`, even though this file's
+//! existing `accountAt(ctx, frame, 3)` bounds check already enforced the
+//! same >=4 requirement as its very first operation — the explicit guard
+//! makes that ordering guarantee visible at the call site instead of
+//! implicit in a position-3 accessor). Target fixtures: `vote/
+//! 6e8f25cb8fb8df2e385a8786537e5ef532e6a7ab_3157971.fix` (Withdraw, <2
+//! accounts), `vote/b3c2ecb3674162469ba4aa8ab17c0d1d224ded86.fix`
+//! (AuthorizeWithSeed, <3 accounts).
 //!
 //! Conformance cluster fix (garbage-tag-authorize-checkorder, 2026-07-18):
 //! the four Authorize* variants are DIFFERENT — real Agave calls
@@ -313,19 +369,28 @@ fn createWithSeed(base: Pubkey32, seed: []const u8, owner: Pubkey32) Error!Pubke
     return out;
 }
 
+/// [agave] `sysvar_cache.rs:287-297` `check_sysvar_account::<S>` — generic
+/// positional sysvar-identity check shared by every `get_sysvar_with_
+/// account_check::*` call in `vote_processor.rs` (Clock at position 1 for
+/// all four Authorize* arms; Rent at position 1 / Clock at position 2 for
+/// `InitializeAccount` — see each call site's own doc comment for its exact
+/// citation). Returns `InstructionError::InvalidArgument` (via the existing,
+/// already-mapped `M9_Vote_InvalidArgument` name — suffix-matched by
+/// `native_error_map.zig`'s generic table) on a pubkey mismatch, matching
+/// `sysvar_cache.rs:294`'s bare `InvalidArgument` (no Custom wrapping).
+fn checkSysvarAccountAt(ctx: *InvokeContext, frame: *ic.InstructionFrame, pos: usize, expected_id: Pubkey32) Error!void {
+    const acct = try accountAt(ctx, frame, pos);
+    if (!std.mem.eql(u8, &acct.pubkey, &expected_id)) return error.M9_Vote_InvalidArgument;
+}
+
 /// [agave] `sysvar_cache.rs:287-297` `check_sysvar_account::<Clock>`,
 /// invoked (as `get_sysvar_with_account_check::clock`) by all four
 /// Authorize* dispatch arms in `vote_processor.rs` BEFORE the vote
 /// account's own state is deserialized — see this file's module-doc
 /// "Conformance cluster fix" note for the full citation chain. All four
-/// place Clock at instruction-account position 1. Returns
-/// `InstructionError::InvalidArgument` (via the existing, already-mapped
-/// `M9_Vote_InvalidArgument` name — suffix-matched by
-/// `native_error_map.zig`'s generic table) on a pubkey mismatch, matching
-/// `sysvar_cache.rs:294`'s bare `InvalidArgument` (no Custom wrapping).
+/// place Clock at instruction-account position 1.
 fn checkClockSysvarAccount(ctx: *InvokeContext, frame: *ic.InstructionFrame) Error!void {
-    const acct = try accountAt(ctx, frame, 1);
-    if (!std.mem.eql(u8, &acct.pubkey, &svc.SYSVAR_CLOCK_ID)) return error.M9_Vote_InvalidArgument;
+    return checkSysvarAccountAt(ctx, frame, 1, svc.SYSVAR_CLOCK_ID);
 }
 
 // ── V4 load/store ────────────────────────────────────────────────────────
@@ -803,15 +868,19 @@ pub fn authorize(ctx: *InvokeContext, frame: *ic.InstructionFrame, new_authority
     try authorizeCore(ctx, frame, vote, .frame, new_authority, vote_authorize);
 }
 
-/// [agave] `vote_processor.rs`'s `process_authorize_with_seed_instruction`
-/// (:21-61): Clock account-check (:36) FIRST, THEN the base-authority
-/// signer/derivation step (:38-50), THEN the nested `authorize()` core
-/// (state load). If the base-authority account (index 2) is a signer,
-/// derive the effective signer key via `create_with_seed` and treat it as
-/// the SOLE signer for the nested `authorize()` core; otherwise pass an
-/// empty signer set (every downstream check then fails
-/// `MissingRequiredSignature`).
+/// [agave] `vote_processor.rs:155-156` — `instruction_context.check_number_
+/// of_instruction_accounts(3)?`, checked BEFORE
+/// `process_authorize_with_seed_instruction` is even entered (i.e. before
+/// the Clock account-check below). Then, inside
+/// `process_authorize_with_seed_instruction` (:21-61): Clock account-check
+/// (:36), THEN the base-authority signer/derivation step (:38-50), THEN the
+/// nested `authorize()` core (state load). If the base-authority account
+/// (index 2) is a signer, derive the effective signer key via
+/// `create_with_seed` and treat it as the SOLE signer for the nested
+/// `authorize()` core; otherwise pass an empty signer set (every downstream
+/// check then fails `MissingRequiredSignature`).
 pub fn authorizeWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8, new_authority: Pubkey32) Error!void {
+    if (frame.account_indices.len < 3) return error.M9_Vote_NotEnoughAccounts;
     try checkClockSysvarAccount(ctx, frame);
     const vote = try accountAt(ctx, frame, 0);
     const base = try accountAt(ctx, frame, 2);
@@ -819,10 +888,18 @@ pub fn authorizeWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, autho
     try authorizeCore(ctx, frame, vote, .{ .single = derived }, new_authority, authorization_type);
 }
 
-/// [agave] `vote_processor.rs:170-188` — account index 3 (new authority)
-/// must be a signer, checked BEFORE `process_authorize_with_seed_instruction`
-/// (which then does its own Clock-check-first ordering, above).
+/// [agave] `vote_processor.rs:170-188` — `check_number_of_instruction_
+/// accounts(4)?` FIRST, THEN account index 3 (new authority) must be a
+/// signer, THEN `process_authorize_with_seed_instruction` (which does its
+/// own >=3/Clock-check-first ordering, above — trivially satisfied here
+/// since this arm already required >=4). The explicit guard below is
+/// defensive/documentation: `accountAt(ctx, frame, 3)` already enforces the
+/// same >=4 requirement as its first operation (bounds-checks position 3),
+/// so this never actually changes behavior, but makes the ordering
+/// guarantee visible at the call site instead of implicit in a
+/// position-3 accessor.
 pub fn authorizeCheckedWithSeed(ctx: *InvokeContext, frame: *ic.InstructionFrame, authorization_type: VoteAuthorizeArg, base_owner: Pubkey32, seed: []const u8) Error!void {
+    if (frame.account_indices.len < 4) return error.M9_Vote_NotEnoughAccounts;
     const new_authority_acct = try accountAt(ctx, frame, 3);
     if (!new_authority_acct.is_signer) return error.M9_Vote_MissingRequiredSignature;
     try authorizeWithSeed(ctx, frame, authorization_type, base_owner, seed, new_authority_acct.pubkey);
@@ -906,7 +983,16 @@ pub fn updateCommission(ctx: *InvokeContext, frame: *ic.InstructionFrame, commis
 // ── 4. Withdraw ──────────────────────────────────────────────────────────
 // [agave] `vote_state/mod.rs:1063-1129`.
 
+/// [agave] `vote_processor.rs:293` — `instruction_context.check_number_of_
+/// instruction_accounts(2)?`, checked BEFORE the vote account's own state
+/// is ever borrowed/decoded (the dispatch arm even `drop(me)`s the
+/// already-borrowed vote account before calling `vote_state::withdraw`,
+/// underscoring that nothing about the vote account is read yet at this
+/// point). A too-short account list raises `InstructionError::
+/// MissingAccount` immediately, regardless of what the lone (or zero)
+/// supplied account(s) contain.
 pub fn withdraw(ctx: *InvokeContext, frame: *ic.InstructionFrame, lamports: u64) Error!void {
+    if (frame.account_indices.len < 2) return error.M9_Vote_NotEnoughAccounts;
     const vote = try accountAt(ctx, frame, 0);
     const state = try loadV4Checked(vote.data, vote.pubkey);
     try verifyAuthorizedSigner(ctx, frame, .frame, state.authorized_withdrawer);
@@ -944,13 +1030,18 @@ pub fn withdraw(ctx: *InvokeContext, frame: *ic.InstructionFrame, lamports: u64)
 }
 
 // ── 5. InitializeAccount ────────────────────────────────────────────────
-// [agave] `vote_processor.rs` (rent-exempt check, dispatch layer, BEFORE
-// `initialize_account` is even called) + `vote_state/mod.rs:1191-1209`.
+// [agave] `vote_processor.rs:131-139` (Rent account-check @ position 1 ->
+// rent-exempt check -> Clock account-check @ position 2, dispatch layer,
+// BEFORE `initialize_account` is even called) + `vote_state/mod.rs:1191-
+// 1209`. See this file's module-doc "InitializeAccount positional
+// Rent/Clock check" fix note for the full citation + fixture list.
 
 pub fn initializeAccount(ctx: *InvokeContext, frame: *ic.InstructionFrame, node_pubkey: Pubkey32, authorized_voter: Pubkey32, authorized_withdrawer: Pubkey32, commission: u8) Error!void {
     const vote = try accountAt(ctx, frame, 0);
+    try checkSysvarAccountAt(ctx, frame, 1, svc.SYSVAR_RENT_ID);
     const rent = try getRent(ctx);
     if (!isRentExempt(rent, vote.lamports, vote.data.len)) return error.M9_Vote_InsufficientFunds;
+    try checkSysvarAccountAt(ctx, frame, 2, svc.SYSVAR_CLOCK_ID);
     const clock = try getClock(ctx);
 
     if (vote.data.len != VOTE_ACCOUNT_DATA_LEN) return error.M9_Vote_InvalidAccountData;
@@ -1160,14 +1251,20 @@ test "M9 vote: InitializeAccount success + already-initialized reject" {
     const withdrawer = [_]u8{0x22} ** 32;
     const voter = [_]u8{0x33} ** 32;
 
+    // Real client account order (solana-vote-interface-6.0.0
+    // instruction.rs:320-326): [0] vote, [1] Rent sysvar, [2] Clock sysvar,
+    // [3] node_pubkey (signer) -- see this file's module-doc
+    // "InitializeAccount positional Rent/Clock check" fix note.
     var specs = [_]AccountSpec{
         .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 100_000_000, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_RENT_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
         .{ .pubkey = node, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true }, // node signs (client always includes it -- see this file's `authorizeCore` doc on frame-wide signer sets)
     };
     var h = try Harness.init(t.allocator, 10_000, &specs);
     defer h.deinit();
     defaultSysvars(&h);
-    try h.pushFrame(0, &.{ 0, 1 });
+    try h.pushFrame(0, &.{ 0, 1, 2, 3 });
     defer h.popFrame();
 
     var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
@@ -1191,18 +1288,22 @@ test "M9 vote: InitializeAccount success + already-initialized reject" {
 
 test "M9 vote: InitializeAccount not rent-exempt -> InsufficientFunds" {
     const t = std.testing;
-    var specs = [_]AccountSpec{.{
-        .pubkey = [_]u8{0x44} ** 32,
-        .lamports = 1, // nowhere near rent-exempt
-        .data_len = VOTE_ACCOUNT_DATA_LEN,
-        .owner = VOTE_PROGRAM_ID,
-        .is_writable = true,
-        .is_signer = false,
-    }};
+    var specs = [_]AccountSpec{
+        .{
+            .pubkey = [_]u8{0x44} ** 32,
+            .lamports = 1, // nowhere near rent-exempt
+            .data_len = VOTE_ACCOUNT_DATA_LEN,
+            .owner = VOTE_PROGRAM_ID,
+            .is_writable = true,
+            .is_signer = false,
+        },
+        .{ .pubkey = svc.SYSVAR_RENT_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+    };
     var h = try Harness.init(t.allocator, 10_000, &specs);
     defer h.deinit();
     defaultSysvars(&h);
-    try h.pushFrame(0, &.{0});
+    try h.pushFrame(0, &.{ 0, 1, 2 });
     defer h.popFrame();
 
     var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
@@ -1668,4 +1769,125 @@ test "M9 vote KAT: Authorize on an under-sized, NOT-rent-exempt-at-3762 account 
     // Real Agave never even reaches the write when the rent-exemption gate
     // fails -- account must be untouched at its original (undersized) length.
     try t.expectEqual(@as(usize, undersized_len), h.ctx.tx.accounts[0].data.len);
+}
+
+// ── Conformance KATs: 3 precondition-ordering fixes (2026-07-18) ───────────
+// InitializeAccount positional Rent/Clock check + Withdraw/AuthorizeWithSeed
+// upfront account-count guard -- see this file's module-doc fix notes for
+// the full Agave citation chain + target fixture list.
+
+test "M9 vote KAT: InitializeAccount with correctly-ordered Rent+Clock sysvar accounts (real client layout: [0] vote [1] Rent [2] Clock [3] node) succeeds -- the positional identity check must not reject the legitimate path" {
+    const t = std.testing;
+    const node = [_]u8{0x11} ** 32;
+    const withdrawer = [_]u8{0x22} ** 32;
+    const voter = [_]u8{0x33} ** 32;
+
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 100_000_000, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_RENT_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = node, .lamports = 0, .data_len = 0, .owner = VOTE_PROGRAM_ID, .is_writable = false, .is_signer = true },
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2, 3 });
+    defer h.popFrame();
+
+    var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 0, .little);
+    @memcpy(data[4..36], &node);
+    @memcpy(data[36..68], &voter);
+    @memcpy(data[68..100], &withdrawer);
+    data[100] = 5;
+
+    try execute(h.ctx, &data);
+    const parsed = try vstate.VoteStateV4.parse(h.ctx.tx.accounts[0].data);
+    try t.expectEqualSlices(u8, &node, &parsed.state.node_pubkey);
+}
+
+test "M9 vote KAT: InitializeAccount with a non-Rent account at position 1 -> InvalidArgument, not InvalidAccountData (reproduces vote/84576eb8a7d3dff4face276a382454cf9b89cd7e_3247128.fix / d731b8c1e9926ca1d533f3a89d47ccd3457082d5_3247128.fix / 5828775fcfa2164fe392921fd6dbe1a7473f4207_3247128.fix / 02e8c3afcf445e827df8da8d22f5cae1a0de4bbe.fix shape)" {
+    const t = std.testing;
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 100_000_000, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = [_]u8{0xEE} ** 32, .lamports = 0, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false }, // [1] NOT the Rent sysvar
+        .{ .pubkey = svc.SYSVAR_CLOCK_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    // Lamports comfortably rent-exempt -- isolates the positional identity
+    // check from the (unrelated) rent-exemption check that runs after it.
+    var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 0, .little);
+    @memset(data[4..], 0);
+
+    try t.expectError(error.M9_Vote_InvalidArgument, execute(h.ctx, &data));
+}
+
+test "M9 vote KAT: InitializeAccount with a non-Clock account at position 2 (Rent at position 1 correct) -> InvalidArgument" {
+    const t = std.testing;
+    var specs = [_]AccountSpec{
+        .{ .pubkey = [_]u8{0x44} ** 32, .lamports = 100_000_000, .data_len = VOTE_ACCOUNT_DATA_LEN, .owner = VOTE_PROGRAM_ID, .is_writable = true, .is_signer = false },
+        .{ .pubkey = svc.SYSVAR_RENT_ID, .lamports = 1, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false },
+        .{ .pubkey = [_]u8{0xEE} ** 32, .lamports = 0, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false }, // [2] NOT the Clock sysvar
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1, 2 });
+    defer h.popFrame();
+
+    var data: [4 + 32 + 32 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 0, .little);
+    @memset(data[4..], 0);
+
+    try t.expectError(error.M9_Vote_InvalidArgument, execute(h.ctx, &data));
+}
+
+test "M9 vote KAT: Withdraw with <2 accounts -> NotEnoughAccounts (missing_account, result=33), not InvalidAccountData (reproduces vote/6e8f25cb8fb8df2e385a8786537e5ef532e6a7ab_3157971.fix shape)" {
+    const t = std.testing;
+    var specs = [_]AccountSpec{voteOwnedSpec()};
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{0}); // only the vote account -- Withdraw needs >=2 (recipient missing)
+    defer h.popFrame();
+
+    var data: [12]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], 3, .little); // Withdraw
+    std.mem.writeInt(u64, data[4..12], 1_000_000, .little);
+
+    try t.expectError(error.M9_Vote_NotEnoughAccounts, execute(h.ctx, &data));
+}
+
+test "M9 vote KAT: AuthorizeWithSeed with <3 accounts -> NotEnoughAccounts (missing_account, result=33), not InvalidArgument (reproduces vote/b3c2ecb3674162469ba4aa8ab17c0d1d224ded86.fix shape: the account-count guard must fire BEFORE the Clock-account check even when the too-short list's account 1 isn't Clock)" {
+    const t = std.testing;
+    var specs = [_]AccountSpec{
+        voteOwnedSpec(),
+        .{ .pubkey = [_]u8{0xEE} ** 32, .lamports = 0, .data_len = 0, .owner = [_]u8{0} ** 32, .is_writable = false, .is_signer = false }, // NOT Clock -- but the count guard must fire first regardless
+    };
+    var h = try Harness.init(t.allocator, 10_000, &specs);
+    defer h.deinit();
+    defaultSysvars(&h);
+    try h.pushFrame(0, &.{ 0, 1 }); // only 2 accounts -- AuthorizeWithSeed needs >=3
+    defer h.popFrame();
+
+    var data: [4 + 4 + 32 + 8 + 32]u8 = undefined; // seed len 0
+    var off: usize = 0;
+    std.mem.writeInt(u32, data[off..][0..4], 10, .little); // AuthorizeWithSeed
+    off += 4;
+    std.mem.writeInt(u32, data[off..][0..4], 1, .little); // VoteAuthorize::Withdrawer
+    off += 4;
+    @memset(data[off..][0..32], 0); // current_authority_derived_key_owner
+    off += 32;
+    std.mem.writeInt(u64, data[off..][0..8], 0, .little); // seed len 0
+    off += 8;
+    @memset(data[off..][0..32], 0); // new_authority
+    off += 32;
+
+    try t.expectError(error.M9_Vote_NotEnoughAccounts, execute(h.ctx, &data));
 }

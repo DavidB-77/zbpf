@@ -585,20 +585,69 @@ pub const SysvarCache = struct {
         return self.last_restart_slot_bytes orelse error.SysvarNotPopulated;
     }
 
-    /// SIMD-0127 generic accessor. Returns canonical bytes for any of the 8
-    /// sysvars by pubkey, or `error.SysvarNotPopulated` (never zero-fills).
+    /// SIMD-0127 generic accessor (`sol_get_sysvar`'s cache lookup). Returns
+    /// canonical bytes for any of the 7 sysvars this syscall actually
+    /// resolves, or `error.SysvarNotPopulated` (never zero-fills).
+    ///
+    /// conformance RC7 (2026-07-18, sol_get_sysvar/{46f967d1,94a24d0f,
+    /// bb0ec2aa}_369105.fix): this used to also match SYSVAR_SLOT_HISTORY_ID
+    /// (an 8th arm). Byte-verified via a temporary per-fixture id/bytes-len
+    /// dump in solGetSysvar: all 3 fixtures pass the EXACT
+    /// SYSVAR_SLOT_HISTORY_ID pubkey as `sysvar_id`, and Vexor matched it
+    /// (bytes.len=0 -- SlotHistory-not-yet-populated-but-Some) and returned
+    /// OFFSET_LENGTH_EXCEEDS_SYSVAR(1) on the resulting bounds check, while
+    /// Agave's own fixtures expect SYSVAR_NOT_FOUND(2) unconditionally for
+    /// this ID. Root cause: Agave's `SyscallGetSysvar::rust`
+    /// (agave-4.2.0-beta.1-src/syscalls/src/sysvar.rs:238-243) resolves the
+    /// cache via `SysvarCache::sysvar_id_to_buffer`
+    /// (program-runtime/src/sysvar_cache.rs:109-127), whose match arms cover
+    /// ONLY Clock/EpochSchedule/EpochRewards/Rent/SlotHashes/StakeHistory/
+    /// LastRestartSlot -- SEVEN sysvars, with no `SlotHistory::check_id` arm
+    /// at all -- so `sol_get_sysvar` on a SlotHistory pubkey ALWAYS falls to
+    /// `&None` -> SYSVAR_NOT_FOUND in Agave, regardless of whether
+    /// SlotHistory itself is populated elsewhere in the cache (it still is,
+    /// and remains reachable via the typed `getSlotHistory()`/
+    /// `getSlotHistoryBytes()` getters above -- e.g. the SlotHistory
+    /// builtin/native-program path -- this fix only removes it from THIS
+    /// syscall's generic-by-pubkey resolution, matching Agave's own scope).
     pub fn getBytesByPubkey(self: *const SysvarCache, pk: Pubkey32) error{SysvarNotPopulated}![]const u8 {
         if (std.mem.eql(u8, &pk, &SYSVAR_CLOCK_ID)) return self.getClockBytes();
         if (std.mem.eql(u8, &pk, &SYSVAR_RENT_ID)) return self.getRentBytes();
         if (std.mem.eql(u8, &pk, &SYSVAR_EPOCH_SCHEDULE_ID)) return self.getEpochScheduleBytes();
         if (std.mem.eql(u8, &pk, &SYSVAR_SLOT_HASHES_ID)) return self.getSlotHashesBytes();
-        if (std.mem.eql(u8, &pk, &SYSVAR_SLOT_HISTORY_ID)) return self.getSlotHistoryBytes();
         if (std.mem.eql(u8, &pk, &SYSVAR_STAKE_HISTORY_ID)) return self.getStakeHistoryBytes();
         if (std.mem.eql(u8, &pk, &SYSVAR_EPOCH_REWARDS_ID)) return self.getEpochRewardsBytes();
         if (std.mem.eql(u8, &pk, &SYSVAR_LAST_RESTART_SLOT_ID)) return self.getLastRestartSlotBytes();
         return error.SysvarNotPopulated;
     }
 };
+
+// conformance RC7 KAT (2026-07-18, sol_get_sysvar/{46f967d1,94a24d0f,
+// bb0ec2aa}_369105.fix): SlotHistory must NOT resolve through the SIMD-0127
+// generic getBytesByPubkey path, matching Agave's sysvar_id_to_buffer
+// (program-runtime/src/sysvar_cache.rs:109-127) having no SlotHistory arm --
+// even when SlotHistory itself IS populated in the cache (so this isn't
+// just "unpopulated -> not found" by coincidence).
+test "getBytesByPubkey KAT: SlotHistory pubkey is never resolved (matches Agave's 7-sysvar sysvar_id_to_buffer, no SlotHistory arm)" {
+    const t = std.testing;
+    var cache = SysvarCache.init(t.allocator);
+    defer cache.deinit();
+
+    // Populate SlotHistory directly (bypassing populateFromBank) so the test
+    // proves the exclusion is pubkey-based, not a side effect of it being
+    // unpopulated.
+    const buf = try t.allocator.alloc(u8, 16);
+    @memset(buf, 0);
+    cache.slot_history_bytes = buf;
+
+    try t.expectError(error.SysvarNotPopulated, cache.getBytesByPubkey(SYSVAR_SLOT_HISTORY_ID));
+    // Sanity: the typed getter still sees it (this fix doesn't touch that path).
+    _ = try cache.getSlotHistoryBytes();
+    // Sanity: a real 7-list sysvar still resolves fine.
+    cache.clock_bytes = try t.allocator.alloc(u8, CLOCK_SIZE);
+    @memset(cache.clock_bytes.?, 0);
+    _ = try cache.getBytesByPubkey(SYSVAR_CLOCK_ID);
+}
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Decoders

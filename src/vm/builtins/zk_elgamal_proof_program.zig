@@ -61,9 +61,19 @@ const ProofType = zkt.ProofType;
 ///     (bank.zig:826/869). It contains NO tx error code and NO CU consumed, so a FAILED zk tx
 ///     contributes only its fee deduction to the delta — identical to Agave's failure regardless of
 ///     the specific InstructionError. "Any error => tx fails => fee-only rollback" is byte-faithful.
-///   • C (feature gate) DISSOLVED: disable_zk_elgamal_proof_program AND reenable_* are BOTH active
-///     (340508256 / 406604256) and features are monotonic => `disabled = disable && !reenable` is
-///     permanently false => permanently ENABLED => "always verify" matches Agave forever.
+///   • C (feature gate) is WIRED (not dissolved): `executeReal` checks
+///     `ctx.disable_zk_elgamal_proof_program_active && !ctx.reenable_zk_elgamal_proof_program_active`
+///     at the very top, before any parsing/CU charge (see invoke_ctx.zig's doc comment on those two
+///     fields). Threaded from the fixture's own FeatureSet in the CONFORMANCE harness
+///     (vexor-conformance/src/native_instr.zig) -- both booleans default false here, so on the LIVE
+///     binary (a separate tree, not touched by this fix) the gate is currently inert because nothing
+///     populates it yet, NOT because "both gates are active and monotonic" (that threading is a
+///     separate queued backport). Once live-threaded, today's testnet state (both gates active,
+///     monotonic) makes the check a permanent no-op there ("always verify" matches Agave) -- but
+///     historical replay of blocks from before `reenable_zk_elgamal_proof_program` activated
+///     (disable=true, reenable=false) now
+///     takes the disabled branch, matching Agave instead of silently executing. NOT "DISSOLVED": a
+///     stale doc claim here previously said this gate could never matter, which was wrong for replay.
 ///   • Direction confirmed ENABLED via read-only RPC (Check 1).
 /// Revert = set false + rebuild (the dispatch branch becomes comptime-dead again).
 /// Residual: the live dispatch->v2DispatchInternal->commitV2Mutations integration for zk is new
@@ -180,13 +190,20 @@ pub fn execute(ctx: *InvokeContext, ix_data: []const u8) Error!void {
 
 /// The real verifier (flip target). ALWAYS COMPILED; exercised by Harness e2e tests.
 pub fn executeReal(ctx: *InvokeContext, ix_data: []const u8) Error!void {
+    // Agave agave-4.2.0-beta.1-src/programs/zk-elgamal-proof/src/lib.rs:172-181 --
+    // the FIRST thing the entrypoint does, before fetching instruction_data,
+    // before any CU charge (declare_process_instruction!'s default charge is 0):
+    // `if disable_zk_elgamal_proof_program && !reenable_zk_elgamal_proof_program
+    // { return Err(InstructionError::InvalidInstructionData); }`. Must stay above
+    // every other check/charge in this function to match zero-CU-consumed.
+    if (ctx.disable_zk_elgamal_proof_program_active and !ctx.reenable_zk_elgamal_proof_program_active) {
+        return error.M9_ZkElGamalProof_InvalidInstructionData;
+    }
+
     if (ctx.currentFrame() == null) return error.M9_ZkElGamalProof_NoActiveFrame;
     if (ix_data.len < 1) return error.M9_ZkElGamalProof_InvalidInstructionData;
     const tag = ix_data[0];
     trace("M9.zk_elgamal_proof.executeReal (tag={d})", .{tag});
-
-    // NB: feature gate (disable/reenable_zk_elgamal_proof_program) is a FLIP-BLOCKER, not
-    // wired here — see header. The program is currently ENABLED on the cluster.
 
     switch (tag) {
         0 => {
@@ -336,6 +353,48 @@ test "M9 zk_elgamal: no active frame rejected" {
     var h = try Harness.init(t.allocator, 10_000, &.{});
     defer h.deinit();
     // no pushFrame => executeReal's currentFrame()==null guard fires first.
+    try t.expectError(error.M9_ZkElGamalProof_NoActiveFrame, execute(h.ctx, &[_]u8{1}));
+}
+
+test "M9 zk_elgamal: disable&&!reenable gate rejects with zero CU, before parsing/currentFrame" {
+    // Agave agave-4.2.0-beta.1-src/programs/zk-elgamal-proof/src/lib.rs:172-181.
+    // No pushFrame at all here: if the gate check didn't run BEFORE the
+    // currentFrame()==null guard, this would instead fail with
+    // M9_ZkElGamalProof_NoActiveFrame -- so this test also pins ordering.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 10_000, &.{});
+    defer h.deinit();
+    h.ctx.disable_zk_elgamal_proof_program_active = true;
+    h.ctx.reenable_zk_elgamal_proof_program_active = false;
+    try t.expectError(error.M9_ZkElGamalProof_InvalidInstructionData, execute(h.ctx, &[_]u8{1}));
+    try t.expectEqual(@as(u64, 10_000), h.ctx.computeRemaining()); // zero CU consumed
+}
+
+test "M9 zk_elgamal: disable&&reenable (monotonic re-enable) => gate inactive, normal execution proceeds" {
+    // reenable=true overrides disable=true (real Agave's `&& !reenable`), so
+    // execution proceeds PAST the gate: reaches CloseContextState's real
+    // arm, charges its CU, then fails on NotEnoughAccounts (0 accounts
+    // pushed) -- a DIFFERENT error variant AND non-zero CU consumed, proving
+    // this took the normal path rather than the gate's zero-CU short-circuit.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 10_000, &.{});
+    defer h.deinit();
+    h.ctx.disable_zk_elgamal_proof_program_active = true;
+    h.ctx.reenable_zk_elgamal_proof_program_active = true;
+    try h.pushFrame(0, &.{});
+    defer h.popFrame();
+    try t.expectError(error.M9_ZkElGamalProof_NotEnoughAccounts, execute(h.ctx, &[_]u8{0}));
+    try t.expect(h.ctx.computeRemaining() < 10_000); // CU WAS consumed (gate short-circuit skipped)
+}
+
+test "M9 zk_elgamal: gate default (both false) => no-op, currentFrame guard still reachable" {
+    // Confirms the gate default (false/false, pre-activation) is a no-op vs.
+    // today's behaviour: with no frame pushed, execution still reaches the
+    // currentFrame()==null guard (NOT the gate's InvalidInstructionData),
+    // proving the gate isn't accidentally always-on.
+    const t = std.testing;
+    var h = try Harness.init(t.allocator, 10_000, &.{});
+    defer h.deinit();
     try t.expectError(error.M9_ZkElGamalProof_NoActiveFrame, execute(h.ctx, &[_]u8{1}));
 }
 

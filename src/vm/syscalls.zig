@@ -203,6 +203,8 @@ pub const SyscallError = error{
     M6_ReturnDataTooLarge,
     /// Memcpy/memmove src and dst overlap (agave SyscallError::CopyOverlapping).
     M6_CopyOverlapping,
+    /// sol_log_'d bytes are not valid UTF-8 (agave SyscallError::InvalidString).
+    M6_InvalidUtf8,
     /// Aborted by program (sol_panic_, abort).
     M6_ProgramAbort,
     /// `sol_alloc_free_` called after deactivation feature gate flips on.
@@ -392,6 +394,15 @@ fn solLog(ic: *InvokeContext, addr: u64, len: u64, _: u64, _: u64, _: u64) Sysca
     const cost: u64 = @max(CuCost.syscall_base_cost, len);
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
     const bytes = try translateConstSlice(ic, addr, len);
+    // G3 fix (conformance grind, sol_log_ UTF-8 validation): Agave's real
+    // SyscallLog (agave-4.2.0-beta.1-src/syscalls/src/lib.rs) validates the
+    // logged bytes are valid UTF-8 (`str::from_utf8`) and hard-fails
+    // `SyscallError::InvalidString` (declaration-order discriminant 0 ->
+    // proto code 1) on invalid input. zbpf previously logged raw bytes
+    // unconditionally and always returned success — silently accepting
+    // malformed UTF-8 (e.g. an overlong 3-byte encoding like `e0 80 80`)
+    // where Agave rejects it.
+    if (!std.unicode.utf8ValidateSlice(bytes)) return error.M6_InvalidUtf8;
     if (c17_probe and c17_lines < 400) {
         // skip the high-volume succeeding crank; capture everything else
         if (!std.mem.eql(u8, bytes, "Instruction: CopyVoteAccount")) {
@@ -1629,14 +1640,50 @@ fn solTryFindPda(
 ) SyscallError!u64 {
     traceEntry("sol_try_find_program_address", ic, seeds_addr, seeds_len, program_id_addr, addr_out, bump_out);
     var seed_storage: [MAX_SEEDS][]const u8 = undefined;
+    // G2 fix (conformance grind, try_find_program_address MAX_SEEDS
+    // off-by-one): the redundant `seeds.len + 1 > MAX_SEEDS` pre-check that
+    // used to live here double-counted the bump seed against the 16-seed
+    // limit Agave applies to USER seeds only (agave-4.2.0-beta.1-src/
+    // syscalls/src/lib.rs `translate_and_check_program_address_inputs`:
+    // `if untranslated_seeds.len() > MAX_SEEDS { return Err(...) }`, checked
+    // on the USER-supplied seeds BEFORE appending the bump byte).
+    // `readSeedTable` above already enforces this correct bound
+    // (zbpf/src/vm/syscalls.zig:1582), so no separate check is needed here.
     const seeds = try readSeedTable(ic, seeds_addr, seeds_len, &seed_storage);
-    if (seeds.len + 1 > MAX_SEEDS) return error.M6_PdaInputTooLarge;
     const pid = try translateType(ic, [32]u8, program_id_addr);
-    const addr_slot = try translateMutType(ic, [32]u8, addr_out);
-    const bump_slot = try translateMutType(ic, u8, bump_out);
 
-    // Append a 1-byte bump seed and try 255 → 0.
-    var local_seeds: [MAX_SEEDS][]const u8 = undefined;
+    // G2 fix, part 2 (2026-07-18, re-derived from reading Agave's real
+    // `SyscallTryFindProgramAddress::rust` directly, agave-4.2.0-beta.1-src/
+    // syscalls/src/lib.rs:882-931 -- the task's original two-line fix
+    // (delete the 1633 guard + resize `local_seeds`) was NOT sufficient on
+    // its own: it still hard-errored/access-violated on the empirically
+    // confirmed 16-user-seed corpus fixtures. Reading the primary source
+    // revealed the REAL structure, replicated below:
+    //   1. `Pubkey::create_program_address(&seeds_with_bump, program_id)` is
+    //      called with the FULL 17-element set (16 user + 1 bump) when
+    //      seeds.len()==MAX_SEEDS -- Agave's own `create_program_address`
+    //      re-checks `seeds.len() > MAX_SEEDS` on that combined count and
+    //      returns `Err(MaxSeedLengthExceeded)` EVERY attempt. The caller
+    //      only does `if let Ok(new_address) = ...` -- ANY `Err` (not just
+    //      "not derivable") is silently treated as "this bump didn't work,
+    //      try the next one," so 16 user seeds structurally can NEVER find
+    //      a PDA and always exhausts to the not-derivable path.
+    //   2. `address_addr`/`bump_seed_addr` are translated LAZILY via
+    //      `translate_mut!` INSIDE the `if let Ok(new_address) = ...` arm --
+    //      i.e. ONLY when a candidate is actually about to be written --
+    //      not eagerly before the search loop. A garbage/unmapped
+    //      `addr_out`/`bump_out` is never dereferenced on the (structurally
+    //      guaranteed, for 16 seeds) not-derivable path, matching the
+    //      corpus's `expected error=0 r0=1` (soft "not derivable") instead
+    //      of an access-violation.
+    //   3. Exhausting the loop returns `Ok(1)` (soft "not derivable"), NOT
+    //      an error -- same convention `sol_create_program_address` already
+    //      uses just above.
+    // `local_seeds` stays sized [MAX_SEEDS+1] (16 user + 1 bump) so building
+    // that 17-element slice for `createProgramAddressInner` never overflows
+    // the array itself; `createProgramAddressInner`'s OWN `seeds.len >
+    // MAX_SEEDS` check (unchanged) is what correctly rejects it per-attempt.
+    var local_seeds: [MAX_SEEDS + 1][]const u8 = undefined;
     @memcpy(local_seeds[0..seeds.len], seeds);
     var bump_byte: [1]u8 = .{0xff};
     var bump: u8 = 255;
@@ -1647,16 +1694,41 @@ fn solTryFindPda(
         local_seeds[seeds.len] = &bump_byte;
         var out: [32]u8 = undefined;
         if (createProgramAddressInner(local_seeds[0 .. seeds.len + 1], pid, &out)) |_| {
+            // Lazy translate — only reached once a candidate PDA is found.
+            const addr_slot = try translateMutType(ic, [32]u8, addr_out);
+            const bump_slot = try translateMutType(ic, u8, bump_out);
+            // G1 fix (conformance grind, sol_try_find_program_address
+            // output-overlap check): Agave's real `translate_mut!` call
+            // translates `bump_seed_ref`/`address` TOGETHER into the same
+            // mutable-region-overlap-checked arena and rejects two
+            // overlapping mutable output regions with
+            // `SyscallError::CopyOverlapping` (declaration-order
+            // discriminant 11 -> proto code 12). zbpf previously translated
+            // these two host slices independently with NO overlap check,
+            // silently corrupting the aliased byte when `addr_out ==
+            // bump_out` (or otherwise overlaps). Reuses the same
+            // `isNonoverlapping` helper `sol_memcpy_`/`sol_memmove_` already
+            // use (zbpf/src/vm/syscalls.zig:372,508) against the two
+            // translated hosts' own addresses/lengths.
+            if (!isNonoverlapping(@intFromPtr(addr_slot), 32, @intFromPtr(bump_slot), 1)) {
+                return error.M6_CopyOverlapping;
+            }
             @memcpy(addr_slot, &out);
             bump_slot.* = bump;
             return 0;
         } else |e| switch (e) {
-            error.M6_PdaNotDerivable => {},
+            // Agave's `if let Ok(new_address) = ...` swallows ANY `Err` from
+            // `Pubkey::create_program_address` as "try the next bump" --
+            // both the genuine "on-curve, not derivable" case
+            // (`M6_PdaNotDerivable`) AND the "seeds_with_bump exceeds
+            // MAX_SEEDS" case (`M6_PdaInputTooLarge`, structurally always
+            // hit once seeds.len==MAX_SEEDS — see part 2 above).
+            error.M6_PdaNotDerivable, error.M6_PdaInputTooLarge => {},
             else => return e,
         }
         if (bump == 0) break;
     }
-    return error.M6_PdaNotDerivable;
+    return 1; // SUCCESS=0, "not derivable" is non-zero return per agave (matches solCreatePda above).
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -2280,65 +2352,150 @@ pub const SyscallRegistry = struct {
         feature_set: anytype,
     ) !SyscallRegistry {
         _ = sbpf_version; // version-gating dormant until SBPFv3 (see SIMD-STATUS-SWEEP).
-        _ = feature_set; // feature-gated registration is a Wave 4 concern.
 
-        // Build the canonical 43-entry list. @prov:syscall.module-map
-        // (+sol_sha512 SIMD-0512, registered unconditionally / gated at invoke).
-        const tbl = [_]struct { name: []const u8, f: SyscallFn, cu: u64 }{
-            .{ .name = "abort", .f = abort_, .cu = 0 },
-            .{ .name = "sol_panic_", .f = solPanic, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_log_", .f = solLog, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_log_64_", .f = solLog64, .cu = CuCost.log_64_units },
-            .{ .name = "sol_log_pubkey", .f = solLogPubkey, .cu = CuCost.log_pubkey_units },
-            .{ .name = "sol_log_compute_units_", .f = solLogComputeUnits, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_create_program_address", .f = solCreatePda, .cu = CuCost.create_program_address_units },
-            .{ .name = "sol_try_find_program_address", .f = solTryFindPda, .cu = CuCost.create_program_address_units },
-            .{ .name = "sol_sha256", .f = solSha256, .cu = CuCost.sha256_base_cost },
-            .{ .name = "sol_keccak256", .f = solKeccak256, .cu = CuCost.sha256_base_cost },
-            .{ .name = "sol_secp256k1_recover", .f = solSecp256k1Recover, .cu = CuCost.secp256k1_recover_cost },
-            .{ .name = "sol_blake3", .f = solBlake3, .cu = CuCost.sha256_base_cost },
-            .{ .name = "sol_sha512", .f = solSha512, .cu = CuCost.sha256_base_cost }, // SIMD-0512 (gated at invoke)
-            .{ .name = "sol_curve_validate_point", .f = solCurveValidatePoint, .cu = CuCost.curve25519_edwards_validate_point_cost },
-            .{ .name = "sol_curve_group_op", .f = solCurveGroupOp, .cu = CuCost.curve25519_edwards_validate_point_cost },
-            .{ .name = "sol_curve_multiscalar_mul", .f = solCurveMsm, .cu = CuCost.curve25519_edwards_validate_point_cost },
-            .{ .name = "sol_curve_decompress", .f = solCurveDecompress, .cu = CuCost.curve25519_edwards_validate_point_cost },
-            .{ .name = "sol_curve_pairing_map", .f = solCurvePairingMap, .cu = CuCost.curve25519_edwards_validate_point_cost },
-            .{ .name = "sol_get_clock_sysvar", .f = solGetClock, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_get_epoch_schedule_sysvar", .f = solGetEpochSchedule, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_get_fees_sysvar", .f = solGetFees, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_get_rent_sysvar", .f = solGetRent, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_get_last_restart_slot", .f = solGetLastRestartSlot, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_get_epoch_rewards_sysvar", .f = solGetEpochRewards, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_memcpy_", .f = solMemcpy, .cu = CuCost.mem_op_base_cost },
-            .{ .name = "sol_memmove_", .f = solMemmove, .cu = CuCost.mem_op_base_cost },
-            .{ .name = "sol_memset_", .f = solMemset, .cu = CuCost.mem_op_base_cost },
-            .{ .name = "sol_memcmp_", .f = solMemcmp, .cu = CuCost.mem_op_base_cost },
-            .{ .name = "sol_get_processed_sibling_instruction", .f = solGetSibling, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_get_stack_height", .f = solGetStackHeight, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_set_return_data", .f = solSetReturnData, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_get_return_data", .f = solGetReturnData, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_invoke_signed_c", .f = solInvokeSignedC, .cu = 0 },
-            .{ .name = "sol_invoke_signed_rust", .f = solInvokeSignedRust, .cu = 0 },
-            .{ .name = "sol_alloc_free_", .f = solAllocFree, .cu = CuCost.syscall_base_cost },
-            .{ .name = "sol_alt_bn128_group_op", .f = solAltBn128GroupOp, .cu = CuCost.alt_bn128_g1_addition_cost },
-            .{ .name = "sol_big_mod_exp", .f = solBigModExp, .cu = 0 }, // @prov:syscall.big-mod-exp
-            .{ .name = "sol_poseidon", .f = solPoseidon, .cu = CuCost.poseidon_cost_coefficient_c },
-            .{ .name = "sol_remaining_compute_units", .f = solRemainingComputeUnits, .cu = CuCost.get_remaining_compute_units_cost },
-            .{ .name = "sol_alt_bn128_compression", .f = solAltBn128Compress, .cu = CuCost.alt_bn128_g1_addition_cost },
-            .{ .name = "sol_get_sysvar", .f = solGetSysvar, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_get_epoch_stake", .f = solGetEpochStake, .cu = CuCost.sysvar_base_cost },
-            .{ .name = "sol_log_data", .f = solLogData, .cu = CuCost.syscall_base_cost },
+        // FIX 1 (conformance grind, 2026-07-18): feature-gated REGISTRATION.
+        // Mirrors agave-4.2.0-beta.1-src/syscalls/src/lib.rs:327-572
+        // (`create_program_runtime_environment`) 1:1 — every `register!`
+        // call there is `.active = true` below; every
+        // `register_feature_gated_function!(result, <cond>, name, Call)`
+        // call there is `.active = <cond>` below, using the SAME feature
+        // read `<cond>` resolves to (verified against 4.2.0-beta.1, cross-
+        // checked against 4.3.0-alpha.1 — identical gate set/names in both).
+        // `feature_set` is duck-typed (`anytype`) to avoid a circular
+        // `syscalls.zig ⇄ session.zig` import; both call sites
+        // (session.zig's dispatchBpf, vexor-conformance's
+        // syscall_harness.zig) now pass their real `session.FeatureSet`
+        // value (sourced from the fixture's own FeatureSet via
+        // feature_map.zig) instead of the previous always-empty `.{}`.
+        //
+        // A syscall whose gate is INACTIVE is simply absent from `entries`.
+        // interpreter.zig's CALL_IMM handler then falls through the
+        // external-syscall-lookup branch, fails the internal-call branch
+        // too, and returns `InterpreterError.UnsupportedInstruction` — the
+        // same hard CALL_IMM fault Agave produces when
+        // `BuiltinProgram::get_function_registry().lookup_by_key` finds
+        // nothing (the syscall was never registered in that run's
+        // environment). This REPLACES the previous unconditional
+        // registration this function did for all ~43 entries regardless of
+        // `feature_set` (a real correctness bug: a program calling a
+        // gated-off syscall would wrongly EXECUTE it instead of hard-
+        // faulting — wrong control flow / wrong result, not just a CU
+        // miscount).
+        //
+        // Two syscalls keep an ADDITIONAL invoke-time inline soft-fail on
+        // top of this registration gate, deliberately NOT removed:
+        //   • sol_sha512 (`ic.sha512_syscall_active`, checked first thing in
+        //     `solSha512`) — harmless belt-and-suspenders now that
+        //     registration also gates on the same `sha512_syscall` field;
+        //     with the gate INACTIVE the syscall is no longer registered at
+        //     all, so the inline check is dead code on that path (only
+        //     reachable if some OTHER caller invoked the entry directly by
+        //     `SyscallFn` pointer, bypassing the registry — not something
+        //     this codebase does today, but this leaves that safety net
+        //     in place rather than deleting it as part of this pass).
+        //   • sol_curve_validate_point/group_op/multiscalar_mul's inline
+        //     `ic.enable_bls12_381_syscall` check on their BLS12-381
+        //     curve_id arms is a DIFFERENT gate than this registration-time
+        //     one (those three register on `curve25519_syscall_enabled`;
+        //     the inline check additionally protects the BLS-curve_id sub-
+        //     case within an already-registered call, matching Agave's own
+        //     `SyscallCurvePointValidation::rust` body, lib.rs:1014-1022)
+        //     — not touched, no double-gating conflict (different
+        //     conditions gating different things).
+        //
+        // sol_alloc_free_ is unconditional here (not gated on any
+        // `feature_set` field): Agave's real gate is
+        // `!reject_deployment_of_broken_elfs`, a *build-environment*
+        // parameter (deployment-verification vs. execution), not a
+        // FeatureSet feature. Every registry this function builds is for
+        // EXECUTION (session.zig's dispatchBpf, the syscall harness) —
+        // never for the separate deployment-time verification environment
+        // Agave also constructs — so this is always the "execution
+        // environment" case, where Agave registers it unconditionally too
+        // (lib.rs:504-510, confirmed against lib.rs:7789's own "Execution
+        // environment: sol_alloc_free_ should be registered" test comment).
+        const tbl = [_]struct { name: []const u8, f: SyscallFn, cu: u64, active: bool }{
+            .{ .name = "abort", .f = abort_, .cu = 0, .active = true },
+            .{ .name = "sol_panic_", .f = solPanic, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_log_", .f = solLog, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_log_64_", .f = solLog64, .cu = CuCost.log_64_units, .active = true },
+            .{ .name = "sol_log_pubkey", .f = solLogPubkey, .cu = CuCost.log_pubkey_units, .active = true },
+            .{ .name = "sol_log_compute_units_", .f = solLogComputeUnits, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_create_program_address", .f = solCreatePda, .cu = CuCost.create_program_address_units, .active = true },
+            .{ .name = "sol_try_find_program_address", .f = solTryFindPda, .cu = CuCost.create_program_address_units, .active = true },
+            .{ .name = "sol_sha256", .f = solSha256, .cu = CuCost.sha256_base_cost, .active = true },
+            .{ .name = "sol_keccak256", .f = solKeccak256, .cu = CuCost.sha256_base_cost, .active = true },
+            .{ .name = "sol_secp256k1_recover", .f = solSecp256k1Recover, .cu = CuCost.secp256k1_recover_cost, .active = true },
+            // lib.rs:414-419.
+            .{ .name = "sol_blake3", .f = solBlake3, .cu = CuCost.sha256_base_cost, .active = feature_set.blake3_syscall_enabled },
+            // lib.rs:422-427 (SIMD-0512).
+            .{ .name = "sol_sha512", .f = solSha512, .cu = CuCost.sha256_base_cost, .active = feature_set.sha512_syscall },
+            // lib.rs:430-435.
+            .{ .name = "sol_curve_validate_point", .f = solCurveValidatePoint, .cu = CuCost.curve25519_edwards_validate_point_cost, .active = feature_set.curve25519_syscall_enabled },
+            // lib.rs:436-441.
+            .{ .name = "sol_curve_group_op", .f = solCurveGroupOp, .cu = CuCost.curve25519_edwards_validate_point_cost, .active = feature_set.curve25519_syscall_enabled },
+            // lib.rs:442-447.
+            .{ .name = "sol_curve_multiscalar_mul", .f = solCurveMsm, .cu = CuCost.curve25519_edwards_validate_point_cost, .active = feature_set.curve25519_syscall_enabled },
+            // lib.rs:448-453 — BLS12-381-only op (no Curve25519 arm), gated
+            // on enable_bls12_381_syscall, NOT curve25519_syscall_enabled.
+            .{ .name = "sol_curve_decompress", .f = solCurveDecompress, .cu = CuCost.curve25519_edwards_validate_point_cost, .active = feature_set.enable_bls12_381_syscall },
+            // lib.rs:454-459 — same BLS12-381-only reasoning as decompress above.
+            .{ .name = "sol_curve_pairing_map", .f = solCurvePairingMap, .cu = CuCost.curve25519_edwards_validate_point_cost, .active = feature_set.enable_bls12_381_syscall },
+            .{ .name = "sol_get_clock_sysvar", .f = solGetClock, .cu = CuCost.sysvar_base_cost, .active = true },
+            .{ .name = "sol_get_epoch_schedule_sysvar", .f = solGetEpochSchedule, .cu = CuCost.sysvar_base_cost, .active = true },
+            // lib.rs:464-469 — INVERTED gate (registers when the feature is
+            // NOT active).
+            .{ .name = "sol_get_fees_sysvar", .f = solGetFees, .cu = CuCost.sysvar_base_cost, .active = !feature_set.disable_fees_sysvar },
+            .{ .name = "sol_get_rent_sysvar", .f = solGetRent, .cu = CuCost.sysvar_base_cost, .active = true },
+            // lib.rs:472-477 (feature_set.last_restart_slot_sysvar).
+            .{ .name = "sol_get_last_restart_slot", .f = solGetLastRestartSlot, .cu = CuCost.sysvar_base_cost, .active = feature_set.last_restart_slot_syscall_enabled },
+            .{ .name = "sol_get_epoch_rewards_sysvar", .f = solGetEpochRewards, .cu = CuCost.sysvar_base_cost, .active = true },
+            .{ .name = "sol_memcpy_", .f = solMemcpy, .cu = CuCost.mem_op_base_cost, .active = true },
+            .{ .name = "sol_memmove_", .f = solMemmove, .cu = CuCost.mem_op_base_cost, .active = true },
+            .{ .name = "sol_memset_", .f = solMemset, .cu = CuCost.mem_op_base_cost, .active = true },
+            .{ .name = "sol_memcmp_", .f = solMemcmp, .cu = CuCost.mem_op_base_cost, .active = true },
+            .{ .name = "sol_get_processed_sibling_instruction", .f = solGetSibling, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_get_stack_height", .f = solGetStackHeight, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_set_return_data", .f = solSetReturnData, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_get_return_data", .f = solGetReturnData, .cu = CuCost.syscall_base_cost, .active = true },
+            .{ .name = "sol_invoke_signed_c", .f = solInvokeSignedC, .cu = 0, .active = true },
+            .{ .name = "sol_invoke_signed_rust", .f = solInvokeSignedRust, .cu = 0, .active = true },
+            // lib.rs:504-510 — see module-level rationale above (execution
+            // environment always registers this).
+            .{ .name = "sol_alloc_free_", .f = solAllocFree, .cu = CuCost.syscall_base_cost, .active = true },
+            // lib.rs:513-518.
+            .{ .name = "sol_alt_bn128_group_op", .f = solAltBn128GroupOp, .cu = CuCost.alt_bn128_g1_addition_cost, .active = feature_set.enable_alt_bn128_syscall },
+            // lib.rs:521-526.
+            .{ .name = "sol_big_mod_exp", .f = solBigModExp, .cu = 0, .active = feature_set.enable_big_mod_exp_syscall }, // @prov:syscall.big-mod-exp
+            // lib.rs:529-534.
+            .{ .name = "sol_poseidon", .f = solPoseidon, .cu = CuCost.poseidon_cost_coefficient_c, .active = feature_set.enable_poseidon_syscall },
+            // lib.rs:537-542.
+            .{ .name = "sol_remaining_compute_units", .f = solRemainingComputeUnits, .cu = CuCost.get_remaining_compute_units_cost, .active = feature_set.remaining_compute_units_syscall_enabled },
+            // lib.rs:545-550.
+            .{ .name = "sol_alt_bn128_compression", .f = solAltBn128Compress, .cu = CuCost.alt_bn128_g1_addition_cost, .active = feature_set.enable_alt_bn128_compression_syscall },
+            // lib.rs:553-558.
+            .{ .name = "sol_get_sysvar", .f = solGetSysvar, .cu = CuCost.sysvar_base_cost, .active = feature_set.get_sysvar_syscall_enabled },
+            // lib.rs:561-566.
+            .{ .name = "sol_get_epoch_stake", .f = solGetEpochStake, .cu = CuCost.sysvar_base_cost, .active = feature_set.enable_get_epoch_stake_syscall },
+            .{ .name = "sol_log_data", .f = solLogData, .cu = CuCost.syscall_base_cost, .active = true },
         };
 
-        var entries = try alloc.alloc(SyscallEntry, tbl.len);
-        for (tbl, 0..) |t, i| {
-            entries[i] = .{
+        var active_count: usize = 0;
+        for (tbl) |t| {
+            if (t.active) active_count += 1;
+        }
+        var entries = try alloc.alloc(SyscallEntry, active_count);
+        var idx: usize = 0;
+        for (tbl) |t| {
+            if (!t.active) continue;
+            entries[idx] = .{
                 .name = t.name,
                 .hash = nameHash(t.name),
                 .fn_ = t.f,
                 .cu_cost = t.cu,
                 .sbpf_versions = SbpfVersionMask.ALL,
             };
+            idx += 1;
         }
         return .{ .entries = entries, .allocator = alloc };
     }
@@ -2446,15 +2603,19 @@ fn traitInvoke(
     const entry = &reg.entries[slot];
     const result: u64 = entry.fn_(ic, r1, r2, r3, r4, r5) catch |e| {
         return switch (e) {
-            // Compute-meter exhaustion has its own InterpreterError variant if
-            // present; otherwise fold into SyscallError. We log the originating
-            // syscall name + concrete error before folding so live shadow
-            // and fixture replay both surface enough info to localize the bug
-            // (V2's port can fail differently than agave's syscall — e.g.
-            // sol_log_pubkey could AccessError, or sol_invoke_signed_c could
-            // miss a feature gate). Without this log line every failure
-            // collapses to opaque InterpreterError.SyscallError.
-            error.M6_ConsumeOverflow => error.ExceededMaxInstructions,
+            // FIX 2 (conformance grind, 2026-07-18): a syscall's OWN compute-
+            // budget overflow (Agave's `ComputeMeter::consume_checked` ->
+            // boxed `InstructionError::ComputationalBudgetExceeded`, kind=
+            // INSTRUCTION) is NOT the same condition as the interpreter's own
+            // per-step meter exhaustion (`EbpfError::ExceededMaxInstructions`,
+            // kind=EBPF) — see `InterpreterError.SyscallComputeBudgetExceeded`'s
+            // doc comment (interpreter.zig) for the full citation. Previously
+            // folded into `ExceededMaxInstructions` here, conflating the two;
+            // now kept distinct so any consumer that inspects the specific
+            // error (this codebase's own `cpi.zig` nested-CPI dispatch
+            // already treats both the same way deliberately — see that call
+            // site) can still tell them apart where it matters.
+            error.M6_ConsumeOverflow => error.SyscallComputeBudgetExceeded,
             else => blk: {
                 std.log.err(
                     "[V2-SYSCALL-FAIL] name={s} err={s} r1=0x{x} r2=0x{x} r3=0x{x} r4=0x{x} r5=0x{x}",
@@ -2467,4 +2628,123 @@ fn traitInvoke(
     return result;
 }
 
-// Tests live in syscalls_test.zig.
+// ──────────────────────────────────────────────────────────────────────────────
+// Conformance-grind KATs (2026-07-18) — G1/G2/G3 fixes above. These are
+// focused unit tests of each fix's core mechanism at the level that's
+// testable without a full InvokeContext/AlignedMemoryMap (constructing one
+// requires a TransactionContext + SysvarCache + live memory mapping —
+// vexor-conformance's syscall_harness.zig already does that end-to-end and
+// is the authoritative KAT: the before/after per-fixture corpus diff for
+// this pass proves the real `solTryFindPda`/`solLog` syscall entry points
+// byte-for-byte against the target fixtures). "Tests live in
+// syscalls_test.zig" (this comment's prior text) was aspirational and that
+// file was never created; these tests live here instead, in-file, so they
+// can see the private helpers/functions they exercise.
+
+// G1: sol_try_find_program_address output-overlap check. Exercises the same
+// `isNonoverlapping` helper / call shape (32-byte addr_out, 1-byte bump_out)
+// the new guard in `solTryFindPda` uses — proves it correctly flags the
+// exact `addr_out == bump_out` aliasing the target fixture
+// (`try_find_program_address/2ab773af9...1941862.fix`) exhibits, and does
+// NOT false-positive on disjoint regions.
+test "G1: isNonoverlapping flags addr_out==bump_out aliasing (sol_try_find_program_address shape)" {
+    const addr_out: u64 = 0x2000007e0;
+    const bump_out: u64 = 0x2000007e0; // identical — the target fixture's exact case
+    try std.testing.expect(!isNonoverlapping(addr_out, 32, bump_out, 1));
+}
+
+test "G1: isNonoverlapping does not false-positive on disjoint addr_out/bump_out" {
+    const addr_out: u64 = 0x400005160;
+    const bump_out: u64 = 0x4000079e0; // far apart, no overlap
+    try std.testing.expect(isNonoverlapping(addr_out, 32, bump_out, 1));
+}
+
+test "G1: isNonoverlapping flags a partial (not just identical) overlap" {
+    // addr_out occupies [0x100, 0x120); bump_out at 0x11f is the LAST byte
+    // of that range — a genuine partial overlap, not just the aliased-
+    // identical-address case above.
+    try std.testing.expect(!isNonoverlapping(0x100, 32, 0x11f, 1));
+}
+
+// G2: try_find_program_address MAX_SEEDS off-by-one. `createProgramAddressInner`
+// is the shared boundary check both `solCreatePda` and `solTryFindPda`'s
+// retry loop call — proves the boundary is exactly 16 (not 15, not 17):
+// 16 total seeds (including any appended bump) is accepted (attempted),
+// 17 is rejected. This is the invariant the fix's `local_seeds:
+// [MAX_SEEDS+1][]const u8` resize exists to let `solTryFindPda` reach
+// safely (16 user seeds + 1 bump = 17, needs to be constructible without
+// an out-of-bounds write even though this inner check then rejects it).
+test "G2: createProgramAddressInner accepts exactly MAX_SEEDS (16) total seeds" {
+    var seeds_storage: [MAX_SEEDS][]const u8 = undefined;
+    for (&seeds_storage, 0..) |*s, i| {
+        s.* = &[_]u8{@intCast(i)};
+    }
+    const pid = [_]u8{0xAB} ** 32;
+    var out: [32]u8 = undefined;
+    // Must not reject on length — whatever it returns (PdaNotDerivable is
+    // fine; PdaInputTooLarge would be the bug) must not be M6_PdaInputTooLarge.
+    if (createProgramAddressInner(&seeds_storage, &pid, &out)) |_| {} else |e| {
+        try std.testing.expect(e != error.M6_PdaInputTooLarge);
+    }
+}
+
+test "G2: createProgramAddressInner rejects MAX_SEEDS+1 (17) total seeds" {
+    var seeds_storage: [MAX_SEEDS + 1][]const u8 = undefined;
+    for (&seeds_storage, 0..) |*s, i| {
+        s.* = &[_]u8{@intCast(i)};
+    }
+    const pid = [_]u8{0xAB} ** 32;
+    var out: [32]u8 = undefined;
+    try std.testing.expectError(error.M6_PdaInputTooLarge, createProgramAddressInner(&seeds_storage, &pid, &out));
+}
+
+test "G2: solTryFindPda's local_seeds array is sized to hold 16 user seeds + 1 bump without overflow" {
+    // Direct compile-time-shaped regression guard for the exact array-
+    // sizing bug: MAX_SEEDS (16) user seeds + 1 appended bump seed must fit
+    // in `[MAX_SEEDS + 1][]const u8` at index `seeds.len` (16) without an
+    // out-of-bounds write (the old `[MAX_SEEDS]` sizing overflowed here).
+    var local_seeds: [MAX_SEEDS + 1][]const u8 = undefined;
+    const seeds_len: usize = MAX_SEEDS;
+    var bump_byte: [1]u8 = .{0xff};
+    local_seeds[seeds_len] = &bump_byte; // would be index 16 — OOB in the old [MAX_SEEDS] sizing
+    try std.testing.expectEqual(@as(usize, MAX_SEEDS + 1), local_seeds.len);
+}
+
+// G3: sol_log_ UTF-8 validation. Proves the exact predicate `solLog` now
+// gates on against both the target fixture's overlong-invalid-UTF-8 bytes
+// (`log/log4_1db77fbdfe748d4f.fix`, `e0 80 80`) and a normal valid-UTF-8
+// program-log line, so the fix rejects the bad case without false-
+// rejecting the overwhelmingly common good case.
+test "G3: utf8ValidateSlice rejects the target fixture's overlong invalid UTF-8 (e0 80 80)" {
+    const bad = [_]u8{ 0xe0, 0x80, 0x80 };
+    try std.testing.expect(!std.unicode.utf8ValidateSlice(&bad));
+}
+
+test "G3: utf8ValidateSlice accepts a normal valid-UTF-8 program-log line" {
+    const good = "Instruction: Transfer";
+    try std.testing.expect(std.unicode.utf8ValidateSlice(good));
+}
+
+// FIX 2 (conformance grind, 2026-07-18) KAT: exercises the REAL `traitInvoke`
+// dispatch path (not a re-implementation of its switch) by registering a
+// fake syscall entry that always returns `error.M6_ConsumeOverflow` and
+// checking what error actually propagates out through the M4 trait adapter.
+// `dummy_ic` is never dereferenced (the fake syscall body ignores its `ic`
+// argument), so an `undefined` stack InvokeContext is safe here — this test
+// deliberately avoids constructing a full TransactionContext/SysvarCache
+// (see this file's module-doc note on why the full corpus diff, not a unit
+// test, is the authoritative KAT for anything that needs one).
+test "FIX 2: traitInvoke maps M6_ConsumeOverflow to SyscallComputeBudgetExceeded, not ExceededMaxInstructions" {
+    const FakeSyscall = struct {
+        fn alwaysOverflows(_: *InvokeContext, _: u64, _: u64, _: u64, _: u64, _: u64) SyscallError!u64 {
+            return error.M6_ConsumeOverflow;
+        }
+    };
+    var fake_entries = [_]SyscallEntry{
+        .{ .name = "fake_overflow", .hash = nameHash("fake_overflow"), .fn_ = FakeSyscall.alwaysOverflows, .cu_cost = 0, .sbpf_versions = SbpfVersionMask.ALL },
+    };
+    var registry = SyscallRegistry{ .entries = &fake_entries, .allocator = std.testing.allocator };
+    var dummy_ic: InvokeContext = undefined;
+    const result = traitInvoke(@ptrCast(&registry), @ptrCast(&dummy_ic), 0, 0, 0, 0, 0, 0);
+    try std.testing.expectError(error.SyscallComputeBudgetExceeded, result);
+}

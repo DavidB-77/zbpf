@@ -221,6 +221,60 @@ pub const Tail = struct {
     };
 };
 
+/// Agave's `authorized_voters` field deserializes straight into a
+/// `BTreeMap<Epoch, Pubkey>` (`solana-vote-interface-6.0.0/src/
+/// authorized_voters.rs`) -- a fresh map built by `insert()`-ing each wire
+/// (epoch,pubkey) pair in stream order. Two consequences of that a
+/// fixed-array round-trip must replicate, independent of whatever mutation
+/// (if any) the containing instruction performs afterward:
+///   1. Dedup: `BTreeMap::insert` on a REPEATED epoch OVERWRITES the prior
+///      value -- the LAST wire occurrence of a given epoch wins.
+///   2. Order: a `BTreeMap` always iterates/serializes in ascending-epoch
+///      order, regardless of the order entries were inserted/read.
+/// An honest on-chain vote account is already de-duped + ascending (Agave
+/// only ever writes this field having been stored in a `BTreeMap`), so this
+/// is a no-op on real accounts; it only matters for adversarial/fuzzed wire
+/// bytes -- exactly what a conformance fixture can (and did) supply.
+/// conformance RC8 (2026-07-18, vote/{409de33b,7504bf36}_...fix): a
+/// `sortAuthorizedVoters` call already existed in vote_program.zig but only
+/// ran on THIS instruction's own insert paths (`getAndUpdateAuthorizedVoter`/
+/// `setNewAuthorizedVoterV4`) -- an instruction that reads/round-trips an
+/// authorized_voters list the FIXTURE'S OWN (adversarial) pre-state already
+/// had out-of-BTreeMap-order, without itself inserting a new entry, echoed
+/// that pre-existing wire order straight through `storeV4`, diverging from
+/// Agave's always-normalized-on-decode output. Normalizing here, at parse
+/// time, matches Agave's real behavior unconditionally instead of only after
+/// specific mutations.
+fn normalizeAuthorizedVoters(t: *Tail) void {
+    var w: usize = 0;
+    var i: usize = 0;
+    while (i < t.authorized_voters_len) : (i += 1) {
+        const cur = t.authorized_voters[i];
+        var dup: ?usize = null;
+        var j: usize = 0;
+        while (j < w) : (j += 1) {
+            if (t.authorized_voters[j].epoch == cur.epoch) {
+                dup = j;
+                break;
+            }
+        }
+        if (dup) |idx| {
+            t.authorized_voters[idx] = cur; // later wire entry overwrites (BTreeMap last-wins)
+        } else {
+            t.authorized_voters[w] = cur;
+            w += 1;
+        }
+    }
+    t.authorized_voters_len = w;
+
+    const S = struct {
+        fn lessThan(_: void, a: AuthorizedVoterEntry, b: AuthorizedVoterEntry) bool {
+            return a.epoch < b.epoch;
+        }
+    };
+    std.mem.sort(AuthorizedVoterEntry, t.authorized_voters[0..t.authorized_voters_len], {}, S.lessThan);
+}
+
 fn parseTailHead(r: *Reader) CodecError!Tail {
     var t: Tail = Tail.EMPTY;
 
@@ -242,6 +296,7 @@ fn parseTailHead(r: *Reader) CodecError!Tail {
     for (0..t.authorized_voters_len) |i| {
         t.authorized_voters[i] = .{ .epoch = try r.u64v(), .pubkey = (try r.bytes(32)).* };
     }
+    normalizeAuthorizedVoters(&t);
     return t;
 }
 
@@ -273,6 +328,7 @@ fn parseTailHeadNoLatency(r: *Reader) CodecError!Tail {
     for (0..t.authorized_voters_len) |i| {
         t.authorized_voters[i] = .{ .epoch = try r.u64v(), .pubkey = (try r.bytes(32)).* };
     }
+    normalizeAuthorizedVoters(&t);
     return t;
 }
 
@@ -533,6 +589,62 @@ test "vote_state: V4 round-trip, empty tail" {
     try t.expectEqual(s.inflation_rewards_commission_bps, parsed.state.inflation_rewards_commission_bps);
     try t.expectEqual(@as(usize, 1), parsed.state.tail.authorized_voters_len);
     try t.expectEqual(@as(u64, 7), parsed.state.tail.authorized_voters[0].epoch);
+}
+
+// conformance RC8 KAT (2026-07-18, vote/{409de33b,7504bf36}_...fix):
+// `parse()` must normalize `authorized_voters` to ascending-epoch,
+// deduped-by-last-wins order regardless of the wire order it was given --
+// matching Agave's BTreeMap<Epoch,Pubkey> deserialize semantics
+// (solana-vote-interface-6.0.0/src/authorized_voters.rs). Byte-verified
+// against both real corpus fixtures: each has a 2-entry authorized_voters
+// list stored epoch-DESCENDING on the wire (adversarial pre-state); before
+// this fix, `storeV4`'s round-trip echoed that wire order straight through
+// on an instruction that doesn't itself touch authorized_voters, diverging
+// from Agave's always-ascending output.
+test "vote_state: VoteStateV4.parse normalizes authorized_voters to ascending-epoch, deduped (BTreeMap semantics)" {
+    const t = std.testing;
+    var s: VoteStateV4 = std.mem.zeroes(VoteStateV4);
+    s.node_pubkey = [_]u8{0x11} ** 32;
+    s.tail = Tail.EMPTY;
+    // Wire order: epoch 12 (pubkey=0xAA) THEN epoch 0 (pubkey=0xBB) --
+    // descending, exactly the adversarial shape the real fixtures hit.
+    s.tail.authorized_voters_len = 2;
+    s.tail.authorized_voters[0] = .{ .epoch = 12, .pubkey = [_]u8{0xAA} ** 32 };
+    s.tail.authorized_voters[1] = .{ .epoch = 0, .pubkey = [_]u8{0xBB} ** 32 };
+
+    var buf: [3762]u8 = undefined;
+    // serialize() writes the wire bytes AS GIVEN (no normalization on write --
+    // this fix normalizes on READ, matching where Agave's BTreeMap
+    // construction actually happens: at deserialize time).
+    const written = try s.serialize(&buf);
+
+    const parsed = try VoteStateV4.parse(buf[0..written]);
+    try t.expectEqual(@as(usize, 2), parsed.state.tail.authorized_voters_len);
+    // Ascending order: epoch 0 first, epoch 12 second.
+    try t.expectEqual(@as(u64, 0), parsed.state.tail.authorized_voters[0].epoch);
+    try t.expectEqualSlices(u8, &([_]u8{0xBB} ** 32), &parsed.state.tail.authorized_voters[0].pubkey);
+    try t.expectEqual(@as(u64, 12), parsed.state.tail.authorized_voters[1].epoch);
+    try t.expectEqualSlices(u8, &([_]u8{0xAA} ** 32), &parsed.state.tail.authorized_voters[1].pubkey);
+}
+
+test "vote_state: VoteStateV4.parse dedups a repeated epoch, last wire occurrence wins (BTreeMap::insert overwrite)" {
+    const t = std.testing;
+    var s: VoteStateV4 = std.mem.zeroes(VoteStateV4);
+    s.node_pubkey = [_]u8{0x11} ** 32;
+    s.tail = Tail.EMPTY;
+    // Wire order: epoch 5 (pubkey=0xCC) THEN epoch 5 AGAIN (pubkey=0xDD) --
+    // BTreeMap::insert would overwrite the first with the second.
+    s.tail.authorized_voters_len = 2;
+    s.tail.authorized_voters[0] = .{ .epoch = 5, .pubkey = [_]u8{0xCC} ** 32 };
+    s.tail.authorized_voters[1] = .{ .epoch = 5, .pubkey = [_]u8{0xDD} ** 32 };
+
+    var buf: [3762]u8 = undefined;
+    const written = try s.serialize(&buf);
+
+    const parsed = try VoteStateV4.parse(buf[0..written]);
+    try t.expectEqual(@as(usize, 1), parsed.state.tail.authorized_voters_len);
+    try t.expectEqual(@as(u64, 5), parsed.state.tail.authorized_voters[0].epoch);
+    try t.expectEqualSlices(u8, &([_]u8{0xDD} ** 32), &parsed.state.tail.authorized_voters[0].pubkey);
 }
 
 test "vote_state: V3 -> V4 migration matches migrateV3ToV4's documented formula" {

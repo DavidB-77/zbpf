@@ -1850,7 +1850,14 @@ fn recursiveExecute(
 
     // Step G: run.
     const r0 = vm.run() catch |err| switch (err) {
-        error.OutOfCompute, error.ExceededMaxInstructions => return CpiError.M7_OutOfCompute,
+        // FIX 2 (conformance grind, 2026-07-18): SyscallComputeBudgetExceeded
+        // (a nested syscall's own budget overflow, interpreter.zig) added
+        // alongside the pre-existing two — deliberately folds to the SAME
+        // CpiError.M7_OutOfCompute as the interpreter's own meter exhaustion;
+        // a nested call running out of compute aborts the whole tx the same
+        // way regardless of which of the two sub-kinds caused it (matches
+        // Agave's tx-wide compute meter — no behavior change from this addition).
+        error.OutOfCompute, error.ExceededMaxInstructions, error.SyscallComputeBudgetExceeded => return CpiError.M7_OutOfCompute,
         else => return CpiError.M7_RecursiveExecuteFailed,
     };
 

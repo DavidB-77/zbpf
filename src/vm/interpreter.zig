@@ -126,6 +126,25 @@ pub const InterpreterError = error{
     DivideOverflow,
     /// Syscall returned an error (M6 contract — opaque to this layer).
     SyscallError,
+    /// FIX 2 (conformance grind, 2026-07-18): a SYSCALL's own compute-budget
+    /// overflow — Agave's `ComputeMeter::consume_checked` (program-runtime/
+    /// src/invoke_context.rs:200-208) returning
+    /// `Err(Box::new(InstructionError::ComputationalBudgetExceeded))` —
+    /// DISTINCT from `ExceededMaxInstructions` above (the INTERPRETER's own
+    /// per-step meter check, `EbpfError::ExceededMaxInstructions`, `kind`=
+    /// EBPF). Both are "compute ran out," but Agave surfaces them as
+    /// different `InstructionError`/error-kind pairs at the instruction
+    /// boundary (a boxed syscall error downcast to `InstructionError` stays
+    /// that specific variant, kind=INSTRUCTION; a raw `EbpfError` does not).
+    /// `vm/syscalls.zig`'s `traitInvoke` maps `M6_ConsumeOverflow` here
+    /// (previously folded into `ExceededMaxInstructions`, conflating the two
+    /// kinds). `cpi.zig`'s nested-CPI dispatch catches this ALONGSIDE
+    /// `ExceededMaxInstructions`/`OutOfCompute` (both still fold to the same
+    /// `CpiError.M7_OutOfCompute` — a nested call's compute exhaustion aborts
+    /// the whole tx the same way regardless of which of the two sub-kinds
+    /// caused it, matching Agave's own tx-wide-meter behavior), so this
+    /// addition changes NO observable CPI behavior.
+    SyscallComputeBudgetExceeded,
     /// Allocator failure inside step (rare — only path is register_trace push,
     /// which we don't enable; reserved for future config flags).
     OutOfMemory,

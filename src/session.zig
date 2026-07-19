@@ -252,6 +252,59 @@ pub const FeatureSet = struct {
     /// SIMD-0268 raise_cpi_nesting_limit_to_8: when true the max instruction
     /// stack depth is 9, else the pre-activation default of 5.
     raise_cpi_nesting_limit_to_8: bool = false,
+
+    /// Conformance grind (2026-07-18, FIX 1) — syscall REGISTRATION gates.
+    /// Mirrors `agave-4.2.0-beta.1-src/syscalls/src/lib.rs:327-572`
+    /// (`create_program_runtime_environment`)'s `register_feature_gated_
+    /// function!` calls 1:1; consumed by `vm/syscalls.zig`'s
+    /// `SyscallRegistry.init` to decide which of the ~43 syscalls to
+    /// include in the registry at all (NOT an invoke-time soft-fail —
+    /// absence from the registry makes the CALL_IMM itself unresolved,
+    /// producing `InterpreterError.UnsupportedInstruction`, matching
+    /// Agave's real behavior when a syscall was never registered). Every
+    /// field below defaults false (pre-activation / no live FeatureSet),
+    /// matching every other SIMD gate on this struct.
+    /// blake3_syscall_enabled — gates `sol_blake3`'s registration (lib.rs:414-419).
+    blake3_syscall_enabled: bool = false,
+    /// curve25519_syscall_enabled — gates `sol_curve_validate_point` /
+    /// `sol_curve_group_op` / `sol_curve_multiscalar_mul`'s registration
+    /// (lib.rs:430-447). NOTE: `sol_curve_decompress` / `sol_curve_pairing_map`
+    /// are gated by `enable_bls12_381_syscall` instead (lib.rs:448-459) — those
+    /// two ops are BLS12-381-only (no Curve25519 arm exists for them), reusing
+    /// the existing `enable_bls12_381_syscall` field above, not this one.
+    curve25519_syscall_enabled: bool = false,
+    /// disable_fees_sysvar — INVERTED gate: `sol_get_fees_sysvar` registers
+    /// when this is FALSE (lib.rs:464-469, `register_feature_gated_function!
+    /// (result, !disable_fees_sysvar, "sol_get_fees_sysvar", ...)`). Default
+    /// false here means the syscall IS registered by default, matching every
+    /// other unconditional-by-default entry (this feature has historically
+    /// been inactive on both mainnet/testnet).
+    disable_fees_sysvar: bool = false,
+    /// last_restart_slot_syscall_enabled — Agave's `feature_set.
+    /// last_restart_slot_sysvar` (lib.rs:341,472-477); gates
+    /// `sol_get_last_restart_slot`'s registration.
+    last_restart_slot_syscall_enabled: bool = false,
+    /// enable_alt_bn128_syscall — gates `sol_alt_bn128_group_op`'s
+    /// registration (lib.rs:513-518).
+    enable_alt_bn128_syscall: bool = false,
+    /// enable_big_mod_exp_syscall — gates `sol_big_mod_exp`'s registration
+    /// (lib.rs:521-526).
+    enable_big_mod_exp_syscall: bool = false,
+    /// enable_poseidon_syscall — gates `sol_poseidon`'s registration
+    /// (lib.rs:529-534).
+    enable_poseidon_syscall: bool = false,
+    /// remaining_compute_units_syscall_enabled — gates
+    /// `sol_remaining_compute_units`'s registration (lib.rs:537-542).
+    remaining_compute_units_syscall_enabled: bool = false,
+    /// enable_alt_bn128_compression_syscall — gates `sol_alt_bn128_compression`'s
+    /// registration (lib.rs:545-550).
+    enable_alt_bn128_compression_syscall: bool = false,
+    /// get_sysvar_syscall_enabled — gates `sol_get_sysvar`'s registration
+    /// (lib.rs:553-558).
+    get_sysvar_syscall_enabled: bool = false,
+    /// enable_get_epoch_stake_syscall — gates `sol_get_epoch_stake`'s
+    /// registration (lib.rs:561-566).
+    enable_get_epoch_stake_syscall: bool = false,
 };
 
 pub const RunOptions = struct {
@@ -579,7 +632,11 @@ fn dispatchBpf(
     defer mm.deinit();
 
     // ── 4. Build the M6 syscall registry ────────────────────────────────────
-    var registry = syscalls.SyscallRegistry.init(alloc, executable_ptr.version(), .{}) catch
+    // `fs` (opts.feature_set, already in scope from line ~484) threaded in —
+    // conformance grind FIX 1 (2026-07-18): registration must see the real
+    // per-run FeatureSet, not an always-empty placeholder (see
+    // SyscallRegistry.init's doc comment).
+    var registry = syscalls.SyscallRegistry.init(alloc, executable_ptr.version(), fs) catch
         return error.RegistryInitFailed;
     defer registry.deinit();
 
