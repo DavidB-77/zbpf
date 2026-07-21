@@ -723,12 +723,33 @@ pub fn serializeParametersAligned(
                 @constCast(acct.data.ptr)
             else
                 @ptrCast(&bytes[layout.host_data_offset]);
+            // syscall-lane fix (2026-07-20): Agave's per-account data region
+            // writability is NOT just the instruction-level `is_writable`
+            // flag -- `modify_memory_region_of_account`
+            // (program-runtime/src/serialization.rs:22-32) sets
+            // `region.writable` from `account.can_data_be_changed().is_ok()`,
+            // and `can_data_be_changed` (transaction-context/src/
+            // instruction_accounts.rs:337-346) requires BOTH `is_writable()`
+            // AND `is_owned_by_current_program()` (`owner == program_id`,
+            // same file:329-334) -- a writable-but-not-owned account's data
+            // region is NOT writable in Agave, full stop (this is the same
+            // rule that makes "write to an account you don't own" fail for
+            // real BPF programs). Source-verified against the conformance
+            // corpus: `alt_bn128/b03e448031c9c0da..._575845.fix` calls
+            // `sol_alt_bn128_compression` (g1_compress) writing exactly
+            // in-bounds (32-byte output into a 32-byte writable account) --
+            // no OOB, no growth involved -- yet expects AccessViolation
+            // (error=12) because that account's owner != program_id. Fixed
+            // here rather than at the harness call site because this is a
+            // genuine `serializeParametersAligned` correctness gap (the
+            // production-shaped shared serializer this whole per-account
+            // region model is spec'd from), not a harness-only concern.
             try input_regions.append(alloc, .{
                 .vaddr_offset = data_vaddr,
                 .haddr = data_haddr,
                 .region_sz = @intCast(dlen),
                 .address_space_reserved = data_reserved,
-                .is_writable = acct.is_writable,
+                .is_writable = acct.is_writable and std.mem.eql(u8, &acct.owner, &program_id),
                 .acc_region_meta_idx = i,
             });
 

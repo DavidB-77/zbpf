@@ -622,6 +622,69 @@ pub const AlignedMemoryMap = struct {
         vm_addr: u64,
         len: u64,
     ) AccessError![]u8 {
+        return self.vmapImpl(acc, vm_addr, len, true);
+    }
+
+    /// syscall-lane fix (2026-07-20): Agave's OOB-growth handler
+    /// (transaction-context/src/transaction.rs:513-575
+    /// `access_violation_handler`, invoked via
+    /// `MemoryMapping::map_with_access_violation_handler`,
+    /// solana-sbpf memory_region.rs:677-707) is wired ONLY onto the low-
+    /// level VM interpreter's own scalar `load`/`store` (the LDX/STX
+    /// bytecode ops — anza-sbpf-ref memory_region.rs:710-734, both call
+    /// `map_with_access_violation_handler`). Syscalls translate pointers
+    /// through a COMPLETELY DIFFERENT, plain `MemoryMapping::map` (no
+    /// handler at all) — see agave `program-runtime/src/memory.rs`'s
+    /// `translate_inner!` macro (line ~27), which every syscall slice/type
+    /// helper (`translate_slice`, `translate_slice_mut_for_cpi`,
+    /// `translate_type*`) expands through, always via `.map`, never
+    /// `.map_with_access_violation_handler`. So a syscall writing past an
+    /// account's live `dlen` — even within the account's
+    /// `MAX_PERMITTED_DATA_INCREASE` reserved slack — is REJECTED
+    /// (AccessViolation) in real Agave; only a raw bytecode STX instruction
+    /// gets the lazy-grow behavior.
+    ///
+    /// `vmap()` above funnels BOTH access shapes through the same
+    /// `findInputMemRegion` → `handleInputMemRegionOob` growth path
+    /// (interpreter.zig's scalar `load`/`store` and syscalls.zig's
+    /// `translateSlice` both call `mm.vmap`), so a syscall's OOB write
+    /// wrongly grows-and-succeeds where Agave hard-rejects. Source-verified
+    /// against the conformance corpus: `alt_bn128/b03e448031c9c0da...
+    /// _575845.fix` writes 64 bytes at input-offset 10496 into a 32-byte
+    /// writable account (address_space_reserved=10272, MAX_REALLOC=10240)
+    /// — expected `AccessViolation` (error=12), Vexor originally reported
+    /// "we succeeded" because `handleInputMemRegionOob` legitimately grew
+    /// the region (request fits inside `address_space_reserved`, ample
+    /// per-tx growth budget) exactly as the interpreter-store path should,
+    /// but a syscall-context write never should.
+    ///
+    /// `vmapNoGrow` is the syscall-shaped sibling: identical dispatch/
+    /// region-resolution logic to `vmap`, but forces `allow_grow=false` so
+    /// `findInputMemRegion` bounds-checks against the CURRENT `region_sz`
+    /// only (no `handleInputMemRegionOob` call) — matching Agave's plain
+    /// `.map()`. Only `syscalls.zig`'s `translateSlice` (the single
+    /// chokepoint documented at that file's own "every syscall that takes a
+    /// VM pointer goes through these" comment) calls this; the interpreter's
+    /// scalar `load`/`store` and `cpi.zig`'s account-writeback path (which
+    /// deliberately drives growth to fit the callee-declared post-length,
+    /// cpi.zig:2107) keep calling `vmap` unchanged — zero behavior change
+    /// for either.
+    pub fn vmapNoGrow(
+        self: *AlignedMemoryMap,
+        acc: MemoryRegionAccess,
+        vm_addr: u64,
+        len: u64,
+    ) AccessError![]u8 {
+        return self.vmapImpl(acc, vm_addr, len, false);
+    }
+
+    fn vmapImpl(
+        self: *AlignedMemoryMap,
+        acc: MemoryRegionAccess,
+        vm_addr: u64,
+        len: u64,
+        allow_grow: bool,
+    ) AccessError![]u8 {
         // PR-5h2 (2026-05-18): the prior "DORMANT" early-return for
         // direct_mapping returned AccessViolation on every vmap call when
         // SIMD-0257 was active — that's why PR-5h (eb8e471) blew up to
@@ -661,7 +724,7 @@ pub const AlignedMemoryMap = struct {
                 offset,
                 len,
                 is_write,
-                self.config.virtual_address_space_adjustments,
+                self.config.virtual_address_space_adjustments and allow_grow,
                 self.accounts_resize_delta_ptr,
                 self.realloc_fn,
                 self.realloc_ctx,

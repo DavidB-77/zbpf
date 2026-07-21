@@ -351,7 +351,14 @@ inline fn translateSlice(
 ) SyscallError![]u8 {
     if (len == 0) return &.{}; // agave allows zero-length translations.
     const mm = try currentMm(ic);
-    return mm.vmap(acc, vm_addr, len) catch return error.M6_AccessViolation;
+    // syscall-lane fix (2026-07-20): syscalls translate through Agave's
+    // plain `MemoryMapping::map` (no OOB-growth handler) -- see
+    // `AlignedMemoryMap.vmapNoGrow`'s doc comment (memory.zig) for the
+    // full Agave source citation. `vmap` (growth-enabled) stays reserved
+    // for the interpreter's own scalar LDX/STX path, which this harness
+    // never exercises but other zbpf consumers (M1/M2 instr harness,
+    // v2_dispatch) do.
+    return mm.vmapNoGrow(acc, vm_addr, len) catch return error.M6_AccessViolation;
 }
 
 inline fn translateConstSlice(ic: *InvokeContext, vm_addr: u64, len: u64) SyscallError![]const u8 {
