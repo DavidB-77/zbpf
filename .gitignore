@@ -2,3 +2,6 @@
 zig-out/
 # Fetched dependency cache for the sBPF fixture packages (regenerated on build).
 zig-pkg/
+# Local vote-tower scratch state; not a build artifact but must never be
+# committed (per-node runtime state, not repo content).
+tower-state.bin

@@ -68,13 +68,44 @@ pure-Zig crypto package extracted from the same validator (bn254 / poseidon /
 secp256k1 / ed25519 / hashes). `src/crypto/compat.zig` is a thin shim exposing
 zolcrypt as the `vex_crypto` module the vendored `syscalls.zig` imports.
 
-BLS12-381 is the one crypto surface zolcrypt does not ship (its production
-implementation links the `blst` C library via FFI, and zolcrypt is FFI-free by
-construction). zbpf M1 provides `src/crypto/bls12_381_syscall.zig` as a
-signature-matching STUB that returns "unsupported": the BLS12-381 syscalls are
-gated behind the `enable_bls12_381_syscall` feature, which is inactive under
-zbpf's M1 pre-activation feature set, so this path is never executed. Folding a
-pure-Zig BLS12-381 into zolcrypt is a later-milestone item.
+BLS12-381 is the one crypto surface zolcrypt does not ship (zolcrypt is
+FFI-free by construction). `src/crypto/bls12_381_syscall.zig` is a real,
+`blst`-FFI-linked implementation of the `sol_curve_*` BLS12-381 syscall
+surface (validate / group-op / decompress / pairing-map), byte-identical to
+the implementation the live Vexor validator runs, and verified against the
+official `solana-bls12-381-syscall` v0.1.0 known-answer vectors (14/14) plus
+in-repo regression KATs (`test-bls`). The syscalls it backs are gated behind
+the `enable_bls12_381_syscall` feature, which defaults inactive in zbpf's
+feature-set snapshot — that gate controls whether the syscall is reachable
+from a program, not whether the implementation underneath it is real.
+
+
+═══════════════════════════════════════════════════════════════════════════════
+ZK-ElGamal proof layer (src/vm/zksdk/)
+═══════════════════════════════════════════════════════════════════════════════
+
+`src/vm/zksdk/` — ElGamal/Pedersen commitments, range proofs, and sigma
+proofs backing the ZkElGamalProof builtin — is a Vexor re-implementation of
+Syndica's Sig (https://github.com/syndica/sig, Apache-2.0) zk-ElGamal proof
+subsystem, written from scratch in native Zig. It is not a copy of Sig's
+code and carries no Sig copyright; Sig served as a reference implementation
+and differential test oracle during the port, and the result is verified
+byte-for-byte against Agave's canonical `solana-zk-sdk` 5.0.1 proof vectors
+(`gap_a_kat_test.zig`).
+
+
+═══════════════════════════════════════════════════════════════════════════════
+Vendored third-party code (vendor/blst)
+═══════════════════════════════════════════════════════════════════════════════
+
+zbpf vendors one piece of third-party code directly (not a behavioral
+reference — actual linked source):
+
+  - blst (https://github.com/supranational/blst, Apache-2.0) —
+    Supranational LLC's BLS12-381 pairing-cryptography library, vendored at
+    `vendor/blst/` and built directly from its C/assembly source, backing
+    `src/crypto/bls12_381_syscall.zig`. See `vendor/blst/LICENSE` for the
+    license text as distributed by Supranational.
 
 
 "Agave", "Firedancer", "Sig", and "Solana" are trademarks of their respective

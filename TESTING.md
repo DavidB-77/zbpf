@@ -8,11 +8,15 @@ zig build test
 
 (core-pinned on a shared box — see [BUILDING.md](BUILDING.md#core-pinning-on-a-shared-box-required)).
 
-It builds and runs **7 test targets**. Each target compiles a package-owned
-test file as a module root; because every one imports `root.zig`, Zig's test
-collector also pulls in the inline `test { … }` blocks carried by the vendored
-VM modules (`elf.zig`, `verifier.zig`, `trace.zig`, …). So each target's count
-is *its own assertions plus the shared vendored-module tests*.
+It builds and runs **15 test targets**. Most compile a package-owned test
+file as a module root; a few (`test-precompiles`, `test-memory`,
+`test-syscalls`, `test-vote`, `test-zk-elgamal`, `test-bls`) instead use a
+`src/vm/` or `src/crypto/` module directly as the root, pulling in that
+module's own inline conformance-grind KATs. Because every target's root
+imports (or is) part of the VM's import graph, Zig's test collector also
+pulls in the inline `test { … }` blocks carried by the shared VM modules
+(`elf.zig`, `verifier.zig`, `trace.zig`, …). So each target's count is *its
+own assertions plus whatever shared-module tests its import graph reaches*.
 
 | Target | File | What it gates |
 |---|---|---|
@@ -23,11 +27,20 @@ is *its own assertions plus the shared vendored-module tests*.
 | `test-cu-regression` | `src/test_cu_regression.zig` | The exact-CU snapshot table — one row per fixture/input (drift guard). |
 | `test-malformed-elf` | `src/test_malformed_elf.zig` | Corrupted-ELF rejection: every malformed image is rejected cleanly, no host crash. |
 | `test-determinism` | `src/test_determinism.zig` | Same inputs → byte-identical result + CU across repeated runs. |
+| `test-builtins-bridge` | `src/test_builtins_bridge_kat.zig` | M3: real builtins bridge — ComputeBudget CPI + System Transfer + the builtins/zksdk layer's own inline KATs. |
+| `test-builtins-parity` | `src/test_builtins_parity.zig` | M3: cross-run parity — exact CU + byte-for-byte post-state vs the in-tree engine reference. |
+| `test-precompiles` | `src/vm/precompiles.zig` | Ed25519/secp256k1/secp256r1 precompile dispatch, against the real `vex_crypto`-identical verify functions. |
+| `test-memory` | `src/vm/memory.zig` | Gapped `Region.translate` multi-frame-crossing access matches Agave/FD canonical bounds. |
+| `test-syscalls` | `src/vm/syscalls.zig` | `sol_try_find_program_address` output-overlap check, `MAX_SEEDS` off-by-one, `sol_log_` UTF-8 validation. |
+| `test-vote` | `src/vm/builtins_resolver.zig` | Vote-program `InitializeAccount`/`Withdraw`/`AuthorizeWithSeed` account-count and ordering edge cases. |
+| `test-zk-elgamal` | `src/vm/builtins_resolver.zig` (filtered) | `disable_zk_elgamal_proof_program` / `reenable_zk_elgamal_proof_program` feature-gate short-circuit, zero CU, before parsing. |
+| `test-bls` | `src/crypto/bls12_381_syscall.zig` | BLS12-381 pairing-map KATs (G2-at-infinity, mixed real/infinity, all-real bilinearity regression). |
 
-As of this writing: **`Build Summary: 15/15 steps succeeded; 221/221 tests
-passed`** (up from the M2 baseline of 85 tests across 3 targets — the four new
-targets add the behavioral, CU-regression, malformed-ELF, and determinism
-suites on top of the shared vendored-module tests).
+As of this writing: **`Build Summary: 31/31 steps succeeded; 988/988 tests
+passed`** (up from the initial M2 baseline of 85 tests across 3 targets — the
+builtins-bridge and conformance-grind phases added the builtins/zksdk bridge,
+the parity cross-run, and the per-module precompiles/memory/syscalls/vote/
+zk-elgamal/BLS gates on top of the original seven).
 
 Run a single target while iterating, e.g.:
 

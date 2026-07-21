@@ -121,8 +121,9 @@ a standalone, FFI-free, pure-Zig crypto library (ed25519 / bn254 / poseidon /
 secp256k1 / hashes) extracted alongside `zbpf` from the same validator. You
 do not need to depend on `zolcrypt` directly — Zig's package manager resolves
 it transitively — but its presence is why `zbpf` has no `blst`/C link
-dependency for anything except the (stubbed-off) BLS12-381 syscall path; see
-[Scope and status](#scope-and-status).
+dependency for anything except the BLS12-381 syscall path (a real,
+`blst`-FFI-linked, KAT-verified implementation — see
+[Scope and status](#scope-and-status)).
 
 Then wire the module import in your `build.zig`:
 
@@ -531,10 +532,10 @@ marked accordingly.
 | `src/vm/heap_trace.zig` | 267 | Optional heap read/write tracing instrumentation (diagnostic, not required for correctness). |
 | `src/vm/native_resolver.zig` | 156 | **Package-owned.** The `NativeProgramResolver` vtable + default no-native-programs resolver described above. |
 | `src/vm/builtins/` | ~9k | **Builtins-bridge phase, vendored.** Vexor's native builtin programs (System/Vote/Stake/Config/ComputeBudget/ALT/ZkElGamalProof/FeatureGate) + their `test_harness.zig`; `mod.zig` is the `isBuiltin`/`dispatch` registry the bridge wraps. |
-| `src/vm/zksdk/` | ~7.8k | **Builtins-bridge phase, vendored.** The pure-Zig ZK-ElGamal proof layer (ElGamal/Pedersen/range + sigma proofs) backing the ZkElGamalProof builtin; self-contained (no `vex_crypto` edge). |
+| `src/vm/zksdk/` | ~7.8k | **Builtins-bridge phase, native re-implementation.** The pure-Zig ZK-ElGamal proof layer (ElGamal/Pedersen/range + sigma proofs) backing the ZkElGamalProof builtin, written from scratch against Sig/Agave as reference oracles (no Sig code, no `vex_crypto` edge); see [NOTICE](NOTICE). |
 | `src/vm/builtins_resolver.zig` | 100 | **Package-owned (builtins-bridge phase).** Wraps `builtins/mod.zig` as a concrete `NativeProgramResolver` — the `zbpf.builtinsResolver()` real bridge. |
 | `src/vm/dispatch_mode.zig` | 113 | Small runtime v1/v2/shadow mode flag inherited from the validator; largely a no-op for `zbpf` embedders (always `.v2` during a `Session.run`). |
-| `src/crypto/bls12_381_syscall.zig` | 122 | Signature-matching **stub** for the BLS12-381 syscall surface (no `blst` FFI) — see [Scope and status](#scope-and-status). |
+| `src/crypto/bls12_381_syscall.zig` | 122 | `blst`-FFI-linked implementation of the BLS12-381 syscall surface, KAT-verified against the official `solana-bls12-381-syscall` v0.1.0 vectors — see [Scope and status](#scope-and-status). |
 | `src/vm/interp_breadcrumb.zig` | 53 | Per-instruction breadcrumb state for interpreter panic localization; libc-free by design so it doesn't drag libc into test builds. |
 | `src/vm/stake_bpf_flag.zig` | 53 | Inherited env-gated flag for the Stake-program dual-path switch; inert unless a caller sets `VEX_STAKE_BPF` and wires a Stake CPI path (neither exists yet). |
 | `src/crypto/compat.zig` | 33 | **Package-owned.** The `vex_crypto`-shaped shim over `zolcrypt` described above. |
@@ -616,25 +617,29 @@ are marked inline in the deferred list and the [Roadmap](#roadmap).
   the frozen initial-phase snapshot. Non-default postures are wired through but not yet
   KAT'd against the live cluster; treat activated gates as embedder-driven,
   not parity-guaranteed, until the builtins-bridge phase.
-- **BLS12-381 is gated off, not implemented** — and **explicitly out of the
-  builtins-bridge phase's scope** (operator-ratified split). The production BLS12-381 syscall path links
-  the `blst` C library via FFI; `zbpf` is pure-Zig-linked only.
-  `src/crypto/bls12_381_syscall.zig` is a signature-matching stub whose every
-  operation reports "unsupported." Because `enable_bls12_381_syscall` defaults
-  `false`, this stub path is never reached; flipping the gate reaches a clean
-  "unsupported" result, never a wrong answer. A pure-Zig BLS12-381 tower is a
-  major standalone crypto initiative queued separately in `zolcrypt` — it does
-  not gate this phase of zbpf. See [CHANGELOG](CHANGELOG.md).
-- **ZkElGamal, by contrast, is shipped.** The full `zksdk/` proof layer is
-  vendored and the ZkElGamalProof builtin is live in the default build (its
-  range/sigma-proof KATs run under `test-builtins-bridge`). A future
-  `-Dzk_elgamal` opt-out to trim build size for embedders that never touch
-  confidential transfers remains a possible later optimization.
-- **Seven test targets, not a full per-module breakdown.** `zig build test`
-  builds `test-hello`, `test-counter`, `test-cpi-resolver`, `test-programs`,
-  `test-cu-regression`, `test-malformed-elf`, and `test-determinism`; each
-  pulls in every `test` block reachable through `zbpf`'s import graph (221
-  tests total), but there is not yet a per-module test-target matrix. See
+- **BLS12-381 is implemented, not a stub.** *(Closed in the conformance-grind
+  phase.)* `src/crypto/bls12_381_syscall.zig` links the `blst` C library via
+  FFI (vendored at `vendor/blst/`, see [NOTICE](NOTICE)) — the same production
+  code path the live Vexor validator runs — and is verified against the
+  official `solana-bls12-381-syscall` v0.1.0 known-answer vectors (14/14)
+  plus in-repo regression KATs (`test-bls`). What *is* still off by default is
+  the `enable_bls12_381_syscall` **feature gate**: it defaults `false` in
+  zbpf's feature-set snapshot, so a program can't reach the syscall unless an
+  embedder flips it — but the implementation underneath is real, not a
+  placeholder. See [CHANGELOG](CHANGELOG.md).
+- **ZkElGamal, similarly, is shipped.** The full `zksdk/` proof layer is a
+  native re-implementation (see [NOTICE](NOTICE)) and the ZkElGamalProof
+  builtin is live in the default build (its range/sigma-proof KATs run under
+  `test-builtins-bridge`; feature-gate short-circuit behavior under
+  `test-zk-elgamal`). There is no build-size opt-out today — `build.zig`
+  exposes no `-D` options — trimming `zksdk/` out of the build for
+  size-sensitive embedders who never touch confidential transfers is an
+  unimplemented idea, not a documented flag.
+- **Fifteen test targets, not a full per-module breakdown.** `zig build test`
+  builds all fifteen (`test-hello` through `test-bls`; see
+  [TESTING.md](TESTING.md) for the full list); each pulls in every `test`
+  block reachable through `zbpf`'s import graph (988 tests total as of this
+  writing), but there is not yet a per-module test-target matrix. See
   [TESTING.md](TESTING.md) for the full breakdown and the CU-regression
   deliberate-update-vs-regression workflow.
 
@@ -710,15 +715,17 @@ consensus-adjacent.
 - ✅ CI: `zig build test` on every push; a cold clone + `zig build test`
   succeeding with no manual path setup is the acceptance gate for this phase (demonstrated).
 
-- **Split out (deliberate):** a pure-Zig BLS12-381 implementation in
-  `zolcrypt` (a major standalone crypto initiative; `enable_bls12_381_syscall`
-  stays a documented gated stub), and an opt-in `-Dzk_elgamal` build-size
-  opt-out (ZkElGamal itself ships in the default build).
+- **Split out (deliberate):** folding the now-real, `blst`-FFI-linked
+  BLS12-381 implementation into `zolcrypt` as a pure-Zig implementation
+  remains a major standalone crypto initiative (`enable_bls12_381_syscall`
+  stays off by default in the meantime); a build-size opt-out for embedders
+  who want to exclude `zksdk/`/ZkElGamal entirely is an unimplemented idea —
+  `build.zig` exposes no `-D` options today.
 
 ## Provenance
 
 `zbpf` was extracted from the Vexor validator's `vex_bpf2` module
-(`/home/davidb/vexor-next` at the time of extraction, commit `103ff91`) per
+(the validator's development tree at the time of extraction, commit `103ff91`) per
 the design investigation in
 `ZBPF-STANDALONE-VM-EXTRACTION-DESIGN-2026-07-12.md`. Full attribution
 detail, including which files are vendored-verbatim versus package-owned
@@ -745,7 +752,14 @@ re-derivations, lives in `NOTICE`; the short version:
     comments.
   - **[Syndica's Sig](https://github.com/syndica/sig)** (Apache-2.0) — a
     Zig-idiom shape reference for the VM and memory map (non-authoritative;
-    used for style, not semantics).
+    used for style, not semantics), and, separately, the reference
+    implementation and differential test oracle for `src/vm/zksdk/` — that
+    layer is a from-scratch native-Zig re-implementation, not a copy of
+    Sig's code, and carries no Sig copyright.
+- **Vendored third-party code (actual linked source, not a reference):**
+  `vendor/blst/` — [Supranational's blst](https://github.com/supranational/blst)
+  (Apache-2.0), the BLS12-381 pairing library `src/crypto/bls12_381_syscall.zig`
+  links via FFI. See `vendor/blst/LICENSE`.
 - **Package-owned code, not extracted verbatim:**
   - `src/session.zig` — a from-scratch re-derivation of the validator's
     Bank-free dispatch orchestrator
@@ -779,7 +793,7 @@ detail lives in two dedicated guides:
   CU-regression table, and the deliberate-update-vs-regression workflow.
 
 ```sh
-zig build test     # build + run all 7 test targets (see TESTING.md)
+zig build test     # build + run all 15 test targets (see TESTING.md)
 zig build          # builds the static zbpf library (compile-checks the whole VM graph)
 zig fmt --check .   # formatting gate
 ```
@@ -792,11 +806,11 @@ a standing rule, applied even when the validator is down:
 nice -n 19 ionice -c3 taskset -c 28-31 zig build test
 ```
 
-As of this writing, at the current (builtins-bridge) phase, `zig build test` reports **`488/488 tests passed`**
-across 9 targets:
+As of this writing, at the current (conformance-grind) phase, `zig build test` reports **`988/988 tests passed`**
+across 15 targets:
 
 ```
-Build Summary: 19/19 steps succeeded; 488/488 tests passed
+Build Summary: 31/31 steps succeeded; 988/988 tests passed
 [ZBPF-HELLO-KAT]       sbpf=v0 err=null r0=0 consumed_cu=105 logs=1 muts=0
 [ZBPF-COUNTER-KAT]     sbpf=v0 err=null r0=0 consumed_cu=153 logs=1 muts=2
 [ZBPF-CPI-MOCK]        err=null r0=0 cu=1122 logs=1 dispatched=1
@@ -806,7 +820,7 @@ Build Summary: 19/19 steps succeeded; 488/488 tests passed
 [ZBPF-PARITY counter_zig] consumed_cu=153 — MATCH (full post-state + CU)
 ```
 
-The nine gate targets:
+The fifteen gate targets:
 
 | Target | Gates |
 |---|---|
@@ -817,8 +831,14 @@ The nine gate targets:
 | `test-cu-regression` | The exact-CU snapshot table (drift guard). |
 | `test-malformed-elf` | Corrupted-ELF images all rejected cleanly, no host crash. |
 | `test-determinism` | Identical inputs → byte-identical result + CU across 5 runs. |
-| `test-builtins-bridge` | **Builtins-bridge phase:** real System/ComputeBudget through `builtinsResolver()` (incl. the full `cpi.zig` path) + the vendored builtins/zksdk layer's own ~232 inline KATs + `builtinsSelfTest()`. |
+| `test-builtins-bridge` | **Builtins-bridge phase:** real System/ComputeBudget through `builtinsResolver()` (incl. the full `cpi.zig` path) + the builtins/zksdk layer's own ~232 inline KATs + `builtinsSelfTest()`. |
 | `test-builtins-parity` | **Builtins-bridge phase:** independent cross-run — full post-state + exact CU diffed byte-for-byte vs the in-tree-engine reference (`counter_zig`, `arith_zig`, `compute_loop_zig`). |
+| `test-precompiles` | Ed25519/secp256k1/secp256r1 precompile dispatch, against the real `vex_crypto`-identical verify functions. |
+| `test-memory` | Gapped `Region.translate` multi-frame-crossing access matches Agave/FD canonical bounds. |
+| `test-syscalls` | `sol_try_find_program_address` output-overlap check, `MAX_SEEDS` off-by-one, `sol_log_` UTF-8 validation. |
+| `test-vote` | Vote-program `InitializeAccount`/`Withdraw`/`AuthorizeWithSeed` account-count and ordering edge cases. |
+| `test-zk-elgamal` | `disable_zk_elgamal_proof_program` / `reenable_zk_elgamal_proof_program` feature-gate short-circuit, zero CU, before parsing. |
+| `test-bls` | BLS12-381 pairing-map KATs (G2-at-infinity, mixed real/infinity, all-real bilinearity regression). |
 
 ### CU-regression table (anchors)
 
