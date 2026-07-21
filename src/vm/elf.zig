@@ -1,13 +1,13 @@
 //! Vexor sBPF ELF parser — spec-for-spec rebuild
 //!
 //! Canonical reference (locked):
-//!   solana-sbpf v0.14.4 — /home/davidb/solana-sbpf-v0.14.4/src/elf.rs
-//!     plus /home/davidb/solana-sbpf-v0.14.4/src/elf_parser/{mod,types,consts}.rs
+//!   solana-sbpf v0.14.4 — solana-sbpf-v0.14.4/src/elf.rs
+//!     plus solana-sbpf-v0.14.4/src/elf_parser/{mod,types,consts}.rs
 //!   solana-sbpf v0.14.4 — src/program.rs (FunctionRegistry, SBPFVersion)
 //!   solana-sbpf v0.14.4 — src/ebpf.rs   (MM_*, INSN_SIZE, hash_symbol_name)
 //!   agave v4.0.0-beta.7 (SHA 65f2d111f0674d3a368fe80893f661c1099e1a5a) — pinned consumer.
 //!
-//! Zig idiom reference (non-authoritative): /home/davidb/sig/src/vm/elf.zig
+//! Zig idiom reference (non-authoritative): sig/src/vm/elf.zig
 //!
 //! This module is the M1 deliverable of the parallel-directory rebuild.
 //! It is fully self-contained:
@@ -31,7 +31,7 @@
 //!   ebpf.rs:36-51     MM_REGION_SIZE / MM_*              → mirrored constants below
 //!
 //! ── SIMD inventory (testnet activation status) ──────────────────────────────
-//! All feature pubkeys harvested from /home/davidb/solana-improvement-documents/
+//! All feature pubkeys harvested from solana-improvement-documents/
 //! Testnet activation slot/epoch is gated by validator's FeatureSet, not this
 //! parser. This parser HONORS the on/off semantics through the
 //! `Config.enabled_sbpf_versions` bitset — flip versions in/out of the set as
@@ -58,7 +58,7 @@
 //! pass `Config.enabled_sbpf_versions` derived from the live FeatureSet.
 //!
 //! ── fix_ledger invariants honored ───────────────────────────────────────────
-//! These come from /home/davidb/.claude/projects/-home-davidb/memory/fix_ledger.md
+//! These come from this project's internal fix-ledger of locked invariants.
 //! Note on tag naming: the spec for this task references `vex-152n` /
 //! `vex-152o` as locked invariants. As of the worktree's fix_ledger snapshot,
 //! those exact tags are NOT present as named entries — but their *semantics*

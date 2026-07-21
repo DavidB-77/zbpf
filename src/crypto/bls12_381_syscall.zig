@@ -11,7 +11,7 @@
 //! artifact (stub always returns false/reject, so it only "passes" on the
 //! ~25% of fixtures where Agave also rejects) — NOT a live-validator defect.
 //! This is now a byte-identical copy of the live tree's real implementation
-//! (`vexor-deploy-nightly-2026-07-17/src/vex_crypto/bls12_381_syscall.zig`,
+//! (the live validator tree's `src/vex_crypto/bls12_381_syscall.zig`,
 //! diffed clean at copy time) so the conformance harness finally exercises
 //! the SAME code path production runs. See RESULTS-M3.md's BLS-M5 addendum
 //! for the reconciliation writeup.

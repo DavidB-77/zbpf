@@ -31,7 +31,7 @@
 //! V2 until SIMD-0490 (Stake) / SIMD-0196 (Stake migrate-to-BPF) /
 //! corresponding Config + ALT migration features activate. Reference target
 //! is therefore agave-3.x (last builtin shape) + sig's Zig port (under
-//! `/home/davidb/sig/src/runtime/program/{stake,config,address_lookup_table}/`),
+//! `sig/src/runtime/program/{stake,config,address_lookup_table}/`),
 //! with delta notes per-file.
 //!
 //! ── Dispatch contract (consumed by M7 cpi.zig) ─────────────────────────────

@@ -31,8 +31,8 @@
 //!     file's fixed-offset `Reader`/`Writer`, the same convention
 //!     `system_program.zig`'s own decode() and `vote_program.zig`'s existing
 //!     tag read already use).
-//!   • Vexor's own prior work: `/home/davidb/vexor-deploy-fec-sp2m1/src/
-//!     vex_svm/voteforge/vote_codec.zig` (the production VOTEFORGE Stage-1
+//!   • Vexor's own prior work: `vex_svm/voteforge/vote_codec.zig` in the
+//!     validator tree (the production VOTEFORGE Stage-1
 //!     codec, live-deployed, already independently byte-verified against a
 //!     real cluster vote account per its own `kat_vote_codec.zig` KATs) is
 //!     the reference architecture this file adapts into `zbpf`'s M9 builtins

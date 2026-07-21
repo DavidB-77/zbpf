@@ -1,11 +1,11 @@
 //! Vexor sBPF bytecode verifier — spec-for-spec rebuild
 //!
 //! Canonical reference (locked):
-//!   solana-sbpf v0.14.4 — /home/davidb/solana-sbpf-v0.14.4/src/verifier.rs (~422 LoC)
+//!   solana-sbpf v0.14.4 — solana-sbpf-v0.14.4/src/verifier.rs (~422 LoC)
 //!   solana-sbpf v0.14.4 — src/program.rs:11-104 (SBPFVersion + version predicates)
 //!   solana-sbpf v0.14.4 — src/ebpf.rs:26-540   (opcodes, INSN_SIZE, get_insn, FRAME_PTR_REG=10)
 //!
-//! Zig idiom reference (non-authoritative): /home/davidb/sig — no `verifier*`
+//! Zig idiom reference (non-authoritative): sig — no `verifier*`
 //! file present at `src/vm/verifier*` as of this snapshot; verifier logic
 //! lives inline in sig's interpreter module. Therefore the canonical Rust
 //! file is the only authoritative source for this rebuild.
@@ -76,7 +76,7 @@
 //!     research; pasted into the comment block at the dispatch site.
 //!
 //! ── SIMD inventory affecting verification ───────────────────────────────────
-//! All feature pubkeys cross-referenced from /home/davidb/solana-improvement-documents/.
+//! All feature pubkeys cross-referenced from solana-improvement-documents/.
 //! Live activation status NOT queried inline — that's the SIMD sweep agent's
 //! job. Listed here for cross-reference only:
 //!

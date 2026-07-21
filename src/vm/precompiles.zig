@@ -51,7 +51,7 @@
 //! `vex_crypto`'s (`src/crypto/compat.zig`'s already-wired `zolcrypt`
 //! re-exports: `ed25519_precompile`, `secp256k1`, `secp256r1`) -- confirmed
 //! by direct `diff` (2026-07-17) to be functionally byte-identical to
-//! `vexor-deploy-fec-sp2m1/src/vex_crypto/{ed25519_precompile,secp256k1,
+//! the validator tree's `src/vex_crypto/{ed25519_precompile,secp256k1,
 //! secp256r1}.zig`, the code the LIVE Vexor validator actually runs for
 //! these three program IDs (only test-code comments/buffer-sizing differ,
 //! zero differences in any `pub fn verify`/`recoverPublicKey`/
@@ -59,7 +59,7 @@
 //! precompile verification, not a fresh reimplementation -- it adds only a
 //! thin identity-dispatch wrapper mirroring the shape
 //! `agave_precompiles::{is_precompile,get_precompile}` exposes upstream, and
-//! the shape `vexor-deploy-fec-sp2m1/src/vex_svm/native/precompiles.zig`'s
+//! the shape the validator tree's `src/vex_svm/native/precompiles.zig`'s
 //! `PRECOMPILES` table already uses one level up in the (read-only,
 //! untouched) validator tree.
 //!

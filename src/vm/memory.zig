@@ -5,12 +5,12 @@
 //! with idiom guidance from `sig/src/vm/memory.zig`.
 //!
 //! Reference targets (single source of truth for semantics):
-//!   solana-sbpf v0.14.4  /home/davidb/solana-sbpf-v0.14.4/src/memory_region.rs
+//!   solana-sbpf v0.14.4  solana-sbpf-v0.14.4/src/memory_region.rs
 //!     - MemoryRegion          (lines 42-137)
 //!     - vm_to_host            (lines 108-136)  ← gapped translation math
 //!     - AlignedMemoryMapping  (lines 348-449)
 //!     - MemoryMapping::map    (lines 513-526)
-//!   sig                  /home/davidb/sig/src/vm/memory.zig
+//!   sig                  sig/src/vm/memory.zig
 //!     - Region.translate      (lines 270-289)  ← Zig idiom + null host_slice handling
 //!     - AlignedMemoryMap      (lines 316-396)
 //!     - VIRTUAL_ADDRESS_BITS  (line 18)

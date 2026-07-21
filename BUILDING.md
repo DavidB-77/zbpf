@@ -18,7 +18,7 @@ This guide covers two distinct build tasks:
 `build.zig.zon`). On the development box that toolchain is:
 
 ```
-/home/davidb/zig-0.15.2/zig
+~/zig-0.15.2/zig
 ```
 
 ### Commands
@@ -37,7 +37,7 @@ with the validator, **even when the validator is down** — the pin is a standin
 rule, not a load-dependent one:
 
 ```sh
-nice -n 19 ionice -c3 taskset -c 28-31 /home/davidb/zig-0.15.2/zig build test
+nice -n 19 ionice -c3 taskset -c 28-31 ~/zig-0.15.2/zig build test
 ```
 
 - `nice -n 19` — lowest CPU priority.
@@ -71,13 +71,13 @@ toolchain (a Solana-patched Zig that knows the `sbf-solana-solana` target and
 ships the `solana-program-sdk` build helper). On the development box:
 
 ```
-/home/davidb/zig-solana-sdk-spike/solana-zig/zig
+~/zig-solana-sdk-spike/solana-zig/zig
 ```
 
 and the program SDK it links against:
 
 ```
-/home/davidb/zig-solana-sdk-spike/solana-program-sdk-zig
+~/zig-solana-sdk-spike/solana-program-sdk-zig
 ```
 
 Each fixture's `build.zig.zon` references that SDK by relative path
@@ -89,7 +89,7 @@ a rebuild to resolve.
 
 ```sh
 cd tests/fixtures_src/arith_zig
-/home/davidb/zig-solana-sdk-spike/solana-zig/zig build
+~/zig-solana-sdk-spike/solana-zig/zig build
 # → zig-out/lib/arith_zig.so
 cp zig-out/lib/arith_zig.so ../../bpf_fixtures/arith_zig.so
 ```

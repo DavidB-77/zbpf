@@ -8,20 +8,20 @@
 //!
 //! Reference targets (single source of truth for semantics):
 //!   solana-sbpf v0.14.4
-//!     /home/davidb/solana-sbpf-v0.14.4/src/interpreter.rs
+//!     solana-sbpf-v0.14.4/src/interpreter.rs
 //!         step()                      lines 173-600
 //!         push_frame()                lines 128-156
 //!         sign_extension()            lines 158-168
 //!         macro translate_memory_access lines 24-46
 //!         macro throw_error           lines 48-64
 //!         macro check_pc              lines 66-74
-//!     /home/davidb/solana-sbpf-v0.14.4/src/ebpf.rs
+//!     solana-sbpf-v0.14.4/src/ebpf.rs
 //!         opcode constants + Insn     lines 53-554
 //!         get_insn_unchecked          lines 674-684
 //!         augment_lddw_unchecked      lines 687-690
-//!     /home/davidb/solana-sbpf-v0.14.4/src/program.rs
+//!     solana-sbpf-v0.14.4/src/program.rs
 //!         SBPFVersion feature flags   lines 11-103
-//!     /home/davidb/solana-sbpf-v0.14.4/src/vm.rs
+//!     solana-sbpf-v0.14.4/src/vm.rs
 //!         Config defaults             lines 56-110
 //!
 //! Vexor invariants preserved (see `fix_ledger.md`):

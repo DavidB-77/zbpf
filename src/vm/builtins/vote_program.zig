@@ -12,8 +12,8 @@
 //!     feature-gated in 4.2).
 //!   • sig: src/runtime/program/vote/{execute.zig,instruction.zig,
 //!     state.zig,state_v4.zig}
-//!   • Vexor's own prior work: `/home/davidb/vexor-deploy-fec-sp2m1/src/
-//!     vex_svm/voteforge/vote_instructions.zig` (VOTEFORGE Stage 3+5, the
+//!   • Vexor's own prior work: `vex_svm/voteforge/vote_instructions.zig` in
+//!     the validator tree (VOTEFORGE Stage 3+5, the
 //!     production, live-deployed, KAT-verified vote executor) is the
 //!     reference architecture for the 8 administrative instructions ported
 //!     below, per the conformance M4 task brief's explicit "port/mirror

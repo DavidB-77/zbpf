@@ -9,9 +9,10 @@ name: ci
 #     cadence rather than discovered by surprise (the copy-out vendoring model's
 #     tripwire; see README "Scope and status" and CHANGELOG M3).
 #
-# Zig is pinned to the same 0.15.2 the repo's `minimum_zig_version` requires and
-# is downloaded directly (no third-party action) so the pin is explicit and the
-# workflow is self-contained.
+# Zig is pinned to the same 0.15.2 the repo's `minimum_zig_version` requires,
+# installed via the mlugg/setup-zig action so the pin is explicit and the
+# install method tracks a maintained, working source instead of a hand-rolled
+# download URL.
 
 on:
   push:
@@ -34,13 +35,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Zig ${{ env.ZIG_VERSION }}
-        run: |
-          set -euo pipefail
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
-          curl -fsSL "$url" -o zig.tar.xz
-          mkdir -p "$HOME/zig"
-          tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
-          echo "$HOME/zig" >> "$GITHUB_PATH"
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Zig version
         run: zig version
@@ -63,13 +60,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Zig ${{ env.ZIG_VERSION }}
-        run: |
-          set -euo pipefail
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
-          curl -fsSL "$url" -o zig.tar.xz
-          mkdir -p "$HOME/zig"
-          tar -xf zig.tar.xz -C "$HOME/zig" --strip-components=1
-          echo "$HOME/zig" >> "$GITHUB_PATH"
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
 
       - name: Parity harness (CU + post-state cross-run)
         run: zig build test-builtins-parity --summary all

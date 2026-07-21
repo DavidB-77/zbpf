@@ -2,7 +2,7 @@ const std = @import("std");
 const solana = @import("solana_program_sdk");
 
 // Build with the solana-zig 0.16 toolchain (see BUILDING.md), e.g.:
-//   /home/davidb/zig-solana-sdk-spike/solana-program-sdk-zig/solana-zig/zig \
+//   ~/zig-solana-sdk-spike/solana-program-sdk-zig/solana-zig/zig \
 //     build --build-file build.zig
 // The resulting zig-out/lib/compute_loop_zig.so is copied into tests/bpf_fixtures/.
 pub fn build(b: *std.Build) !void {
