@@ -36,8 +36,8 @@ own assertions plus whatever shared-module tests its import graph reaches*.
 | `test-zk-elgamal` | `src/vm/builtins_resolver.zig` (filtered) | `disable_zk_elgamal_proof_program` / `reenable_zk_elgamal_proof_program` feature-gate short-circuit, zero CU, before parsing. |
 | `test-bls` | `src/crypto/bls12_381_syscall.zig` | BLS12-381 pairing-map KATs (G2-at-infinity, mixed real/infinity, all-real bilinearity regression). |
 
-As of this writing: **`Build Summary: 31/31 steps succeeded; 988/988 tests
-passed`** (up from the initial M2 baseline of 85 tests across 3 targets — the
+As of this writing: **`Build Summary: 31/31 steps succeeded; 1065/1065 tests
+passed`** (up from the initial M2 baseline of 85 tests across 3 targets, the
 builtins-bridge and conformance-grind phases added the builtins/zksdk bridge,
 the parity cross-run, and the per-module precompiles/memory/syscalls/vote/
 zk-elgamal/BLS gates on top of the original seven).

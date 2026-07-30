@@ -12,8 +12,8 @@ library, not a service or a daemon.
 
 It is not a clean-room toy interpreter written to *approximate* Solana's VM.
 It is extracted, module for module, from the sBPF engine inside the live
-[Vexor](#) validator — the independent, Zig-native Solana validator that
-votes on Solana testnet in production — whose execution semantics and
+[Vexor](#) validator (the independent, Zig-native Solana validator that
+votes on Solana testnet in production), whose execution semantics and
 compute-unit accounting are audited byte-for-byte against
 `anza-xyz/agave @ 4.2.0-beta.0`. The interpreter, the verifier, the ELF
 loader, and the input-region serializer in this repository are the same code
@@ -60,17 +60,17 @@ production validator, and none of the validator's operational weight.
 ## Who it's for
 
 - **Fuzzers** targeting sBPF opcode semantics, the ELF/verifier pass, or the
-  input-region serializer — `zbpf` gives a fuzz harness a real interpreter to
+  input-region serializer: `zbpf` gives a fuzz harness a real interpreter to
   drive without standing up a validator.
 - **Program-test tooling** in the shape of `LiteSVM` / `solana-program-test`:
   anything that wants to execute one instruction against synthetic account
   state and inspect the result, without a ledger or a running cluster.
-- **Education and experimentation** with the Solana VM — a small,
+- **Education and experimentation** with the Solana VM: a small,
   inspectable, pure-Zig codebase to read and step through.
 - **Cross-chain / other-runtime tooling** that wants to reuse sBPF as a
   bytecode format independent of Solana's native programs (the pluggable
   `NativeProgramResolver`, below, exists precisely for this use case).
-- **The Vexor Zig SDK's dual-oracle conformance suite** — `zbpf` is a second,
+- **The Vexor Zig SDK's dual-oracle conformance suite**: `zbpf` is a second,
   independent execution oracle a Zig SDK can diff its own local-execution
   results against, distinct from the validator itself.
 
@@ -78,13 +78,13 @@ production validator, and none of the validator's operational weight.
 
 Local/offline sBPF runtimes are common; a *cluster-exact compute-unit meter*
 is not. `zbpf`'s differentiator is that its compute metering is not an
-approximation of Agave's — it is the audited product of the Agave-4.2
+approximation of Agave's: it is the audited product of the Agave-4.2
 CU-parity work carried by the Vexor validator, which closed roughly twenty
 distinct metering divergences (hash-syscall cost, `sol_big_mod_exp` stub
 behavior, per-CPI `INVOKE_UNITS`, heap-cost wiring, loader entry costs, and
 more) against `anza-xyz/agave @ 4.2.0-beta.0`. When `zbpf` reports
 `consumed_cu`, that number is meant to match what the Solana cluster itself
-would charge for the same program and inputs — not a ballpark, not "close
+would charge for the same program and inputs, not a ballpark, not "close
 enough for a fuzzer."
 
 This is proven in-repository, not just asserted: the initial load/verify/run
@@ -638,7 +638,7 @@ are marked inline in the deferred list and the [Roadmap](#roadmap).
 - **Fifteen test targets, not a full per-module breakdown.** `zig build test`
   builds all fifteen (`test-hello` through `test-bls`; see
   [TESTING.md](TESTING.md) for the full list); each pulls in every `test`
-  block reachable through `zbpf`'s import graph (988 tests total as of this
+  block reachable through `zbpf`'s import graph (1065 tests total as of this
   writing), but there is not yet a per-module test-target matrix. See
   [TESTING.md](TESTING.md) for the full breakdown and the CU-regression
   deliberate-update-vs-regression workflow.
@@ -806,11 +806,11 @@ a standing rule, applied even when the validator is down:
 nice -n 19 ionice -c3 taskset -c 28-31 zig build test
 ```
 
-As of this writing, at the current (conformance-grind) phase, `zig build test` reports **`988/988 tests passed`**
+As of this writing, at the current (conformance-grind) phase, `zig build test` reports **`1065/1065 tests passed`**
 across 15 targets:
 
 ```
-Build Summary: 31/31 steps succeeded; 988/988 tests passed
+Build Summary: 31/31 steps succeeded; 1065/1065 tests passed
 [ZBPF-HELLO-KAT]       sbpf=v0 err=null r0=0 consumed_cu=105 logs=1 muts=0
 [ZBPF-COUNTER-KAT]     sbpf=v0 err=null r0=0 consumed_cu=153 logs=1 muts=2
 [ZBPF-CPI-MOCK]        err=null r0=0 cu=1122 logs=1 dispatched=1

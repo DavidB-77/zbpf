@@ -7,6 +7,69 @@ Agave-4.2 CU-parity work carried by that validator (pinned reference:
 `anza-xyz/agave @ 4.2.0-beta.0`). Each release records that provenance
 explicitly.
 
+## [0.4.1] — SlotHistory/stake-warmup decode fix, CPI account-cap correction, epoch-stake hook scaffold, public zolcrypt dependency
+
+**Headline:** three targeted ports from the Vexor validator, plus a build fix.
+`decodeSlotHistory` now reads the real on-chain SlotHistory layout instead of
+a stale one that rejected every genuine account. The CPI account-cap constant
+was off by one against Agave. `sol_get_epoch_stake` gained the hook structure
+a future embedder can wire to a real stake source. `zolcrypt` now resolves
+from the public repository instead of a local path, which unblocks CI.
+
+### Fixed
+
+- **SlotHistory decode (`a0304c1`).** `decodeSlotHistory` used a stale layout
+  (2048 bitvec blocks, no bincode Option tag) that rejected every real
+  on-chain SlotHistory account; the real layout is 16384 blocks plus an
+  Option tag, 131,097 bytes total. The failure was silently swallowed,
+  leaving StakeHistory callers with an empty view whenever a real account was
+  fed through. `sysvar_cache.zig` now decodes the full layout (Option tag,
+  16384 blocks, `num_bits`, `next_slot`, exact-size check); `SlotHistory.bits`
+  is renamed to `.blocks` (a zero-copy sub-slice) with word-wise
+  `block()`/`blockCount()` readers, since offset 9 is not `u64`-aligned and
+  the previous `@ptrCast(@alignCast)` view was misaligned undefined behavior.
+  Paired in the same commit: `builtins/stake_program.zig`'s warmup arm
+  changes `@intFromFloat` to `@max(1, lossyCast)`, a saturating conversion in
+  place of unchecked illegal behavior on an out-of-range `f64` in
+  ReleaseFast. That line was only safe by accident, because the decode
+  always failed before reaching it; the decode fix arms it for the first
+  time. Ported from `vexor-next` `b9c68f4`.
+- **CPI account-count cap, 256 to 255 (`f3f4087`, F623).** Agave's
+  `transaction-context` defines `MAX_ACCOUNTS_PER_INSTRUCTION = 255` (one
+  index is reserved as `NON_DUP_MARKER`), distinct from
+  `MAX_ACCOUNTS_PER_TRANSACTION = 256`. `zbpf` had copied the transaction-wide
+  value onto the instruction-wide constant. Added a comptime assert tying the
+  constant to `serialize.zig`'s `NON_DUP_MARKER`, mirroring Agave's own
+  `static_assertions::const_assert_eq!`. Ported from `vexor-next` `c8b3b40`.
+
+### Added
+
+- **`sol_get_epoch_stake` hook structure (`38c0f9c`, SIMD-0133, F763).** Both
+  `solGetEpochStake` branches previously hardcoded a `0` return. This adds the
+  same opaque `(ctx, fn)` hook pair the validator uses on `InvokeContext`: a
+  lazy, cached `epoch_total_stake_fn` for the addr-zero total-stake query, and
+  an `epoch_vote_stake_fn` for the per-vote-account query, matching Agave's
+  `Bank::get_current_epoch_total_stake` / `get_current_epoch_vote_accounts`.
+  `zbpf` has no `bank`/`AccountsDb`/epoch-stakes source of its own (it is a
+  standalone BPF VM, not a full validator), so this ports the *structure*
+  only. Until a caller wires the four new `InvokeContext` fields to a real
+  stake source, both branches still return `0`, byte-identical to the
+  pre-change stub. This is documented and unwired, not implemented: an
+  embedder gets a `0` result unless they supply their own stake source.
+  Ported from `vexor-next` `1631baa`.
+
+### Changed
+
+- **`zolcrypt` dependency now public (`9bf5ba3`).** `build.zig.zon` resolves
+  `zolcrypt` from `https://github.com/DavidB-77/zolcrypt` instead of the
+  local relative path (`../zolcrypt`), resolving the CI failure recorded as a
+  Known Issue in 0.4.0.
+
+### Test counts
+
+- Current: **1065/1065 tests across 31 build steps, 15 test targets**
+  (verified directly against this release).
+
 ## [0.4.0] — Syscall-vs-interpreter memory-semantics fix, conformance grind, zksdk nativization, BLS12-381
 
 **Headline:** two Agave-source-verified fixes to the per-account input-region
