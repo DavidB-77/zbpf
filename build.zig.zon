@@ -5,8 +5,13 @@
     .fingerprint = 0xe57b3d310173c548,
     .dependencies = .{
         // Standalone pure-Zig crypto (ed25519 / bn254 / poseidon / secp / hashes).
-        // Local path for M1; future: https://github.com/DavidB-77/zolcrypt
-        .zolcrypt = .{ .path = "../zolcrypt" },
+        // Public as of 2026-07-30: https://github.com/DavidB-77/zolcrypt.
+        // Pinned to current master (ed25519 strict-default + secp256k1 bounds
+        // fixes via PR #1).
+        .zolcrypt = .{
+            .url = "https://github.com/DavidB-77/zolcrypt/archive/refs/heads/master.tar.gz",
+            .hash = "zolcrypt-0.1.0-YAQxw-jNDwCft5jgFom6nfcf6A-8JhnmVjm1a37ROOcP",
+        },
     },
     .paths = .{
         "build.zig",
