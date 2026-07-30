@@ -154,9 +154,26 @@ pub const FEES_SIZE: usize = 8;
 pub const SLOT_HASHES_MAX_ENTRIES: usize = 512;
 // SlotHashes: u64 length-prefix + N × (u64 slot + 32-byte hash)
 pub const SLOT_HASHES_MAX_SIZE: usize = 8 + SLOT_HASHES_MAX_ENTRIES * 40;
-// SlotHistory: u64 hash_len + 2048 × u64 + u64 next_slot. @prov:sysvar.wire-sizes
-pub const SLOT_HISTORY_BITVEC_BLOCKS: usize = 2048; // 131072 bits / 64
-pub const SLOT_HISTORY_SIZE: usize = 8 + SLOT_HISTORY_BITVEC_BLOCKS * 8 + 8;
+// SlotHistory: bincode Option<Vec<u64>> tag(1 byte, must be 1=Some for a
+// populated on-chain sysvar) + u64 vec-len (block_count) + block_count × u64
+// bitvec blocks + u64 num_bits (BitVec.len, the struct's OWN len field, not
+// part of the Option<Vec>) + u64 next_slot. Ported verbatim (2026-07-30) from
+// vexor-next commit b9c68f4 (bpf2: decode the real on-chain SlotHistory
+// layout), which corrected this against the gold standard (Sig
+// shared/runtime/sysvar/slot_history.zig:24-26, STORAGE_SIZE=131_097,
+// MAX_ENTRIES=1024*1024) and the BitVecConfig encoder (Sig
+// shared/bloom/bit_vec.zig: `bits: ?[]T` serializes as an Option<Vec<T>>,
+// i.e. tag + len-prefix + elements, followed by the struct's own `len: u64`).
+// The prior 2048/no-tag layout below rejected EVERY real on-chain
+// 131,097-byte SlotHistory account outright — decodeSlotHistory always
+// failed and (in vexor) populateFromBank aborted BEFORE decodeStakeHistory
+// ran, leaving StakeHistory silently empty. zbpf's populateFromBank isolates
+// each sysvar's decode failure per-sysvar (see the `if (decodeSlotHistory(b))
+// |sh| ... else |_| {}` swallow below), so the failure mode here was "every
+// getSlotHistory() call returns SysvarNotPopulated", not a StakeHistory
+// cross-contamination — but the decoder was equally broken. @prov:sysvar.wire-sizes
+pub const SLOT_HISTORY_BITVEC_BLOCKS: usize = 16384; // 1_048_576 bits / 64 — Agave MAX_ENTRIES
+pub const SLOT_HISTORY_SIZE: usize = 1 + 8 + SLOT_HISTORY_BITVEC_BLOCKS * 8 + 8 + 8;
 // StakeHistory: u64 length-prefix + up to 512 × (u64 epoch + u64×3 entry) = 8 + 512*32
 pub const STAKE_HISTORY_MAX_ENTRIES: usize = 512;
 pub const STAKE_HISTORY_MAX_SIZE: usize = 8 + STAKE_HISTORY_MAX_ENTRIES * 32;
@@ -269,10 +286,25 @@ pub const SlotHashes = struct {
 };
 
 pub const SlotHistory = struct {
-    /// Bitvec packed into u64 blocks; block i bit j tracks slot (i*64+j) seen.
-    bits: []const u64,
+    /// Bitvec bytes, little-endian u64 blocks back to back; block i bit j
+    /// tracks slot (i*64+j) seen. Zero-copy: a sub-slice of the cache's
+    /// owned `slot_history_bytes` — offset 9 in the wire format is not
+    /// u64-aligned, so this is read word-by-word via `block()`
+    /// (`std.mem.readInt` has no alignment requirement) rather than
+    /// materialised into a separate `[]const u64` allocation.
+    blocks: []const u8,
     /// Next slot to record (highest seen + 1).
     next_slot: u64,
+
+    pub fn blockCount(self: SlotHistory) usize {
+        return self.blocks.len / 8;
+    }
+
+    /// Read bitvec block `i` (u64, little-endian). Caller must keep
+    /// `i < blockCount()`, same contract as indexing any other slice.
+    pub fn block(self: SlotHistory, i: usize) u64 {
+        return std.mem.readInt(u64, self.blocks[i * 8 ..][0..8], .little);
+    }
 };
 
 pub const StakeHistoryEntry = extern struct {
@@ -344,10 +376,15 @@ pub const SysvarCache = struct {
     epoch_schedule_view: ?EpochSchedule = null,
     epoch_rewards_view: ?EpochRewards = null,
     last_restart_slot_view: ?LastRestartSlot = null,
-    // SlotHashes/SlotHistory/StakeHistory hold view slices into the *_bytes.
+    // SlotHashes/StakeHistory/SlotHistory all hold view slices into the
+    // *_bytes fields — no separate allocation, nothing extra to free in
+    // deinit(). SlotHistory's `.blocks` is read word-by-word via
+    // `std.mem.readInt` (see SlotHistory.block() above) rather than
+    // pointer-cast into a `[]const u64`, because offset 9 in the wire format
+    // is not u64-aligned and a `@ptrCast(@alignCast(...))` view there would
+    // be misaligned UB.
     slot_hashes_entries: ?[]const SlotHashEntry = null,
-    slot_history_bits: ?[]const u64 = null,
-    slot_history_next: u64 = 0,
+    slot_history_view: ?SlotHistory = null,
     stake_history_entries: ?[]const StakeHistoryEntry = null,
     recent_blockhashes_entries: ?[]const RecentBlockhashesEntry = null,
 
@@ -512,8 +549,7 @@ pub const SysvarCache = struct {
         }
         if (self.slot_history_bytes) |b| {
             if (decodeSlotHistory(b)) |sh| {
-                self.slot_history_bits = sh.bits;
-                self.slot_history_next = sh.next_slot;
+                self.slot_history_view = sh;
             } else |_| {}
         }
         if (self.stake_history_bytes) |b| {
@@ -597,8 +633,7 @@ pub const SysvarCache = struct {
         return self.slot_hashes_bytes orelse error.SysvarNotPopulated;
     }
     pub fn getSlotHistory(self: *const SysvarCache) error{SysvarNotPopulated}!SlotHistory {
-        const b = self.slot_history_bits orelse return error.SysvarNotPopulated;
-        return .{ .bits = b, .next_slot = self.slot_history_next };
+        return self.slot_history_view orelse error.SysvarNotPopulated;
     }
     pub fn getSlotHistoryBytes(self: *const SysvarCache) error{SysvarNotPopulated}![]const u8 {
         return self.slot_history_bytes orelse error.SysvarNotPopulated;
@@ -765,19 +800,114 @@ fn decodeSlotHashes(alloc: std.mem.Allocator, b: []const u8) SysvarError![]const
     return out;
 }
 
-fn decodeSlotHistory(b: []const u8) error{InvalidLayout}!struct { bits: []const u64, next_slot: u64 } {
-    // @prov:sysvar.wire-sizes — u64 bitvec_block_count + N × u64 bits + u64 next_slot.
-    if (b.len < 8) return error.InvalidLayout;
-    const block_count = std.mem.readInt(u64, b[0..8], .little);
+fn decodeSlotHistory(b: []const u8) error{InvalidLayout}!SlotHistory {
+    // @prov:sysvar.wire-sizes — bincode Option<Vec<u64>> tag(1) + u64 vec-len
+    // (block_count) + block_count × u64 bitvec blocks + u64 num_bits
+    // (BitVec.len) + u64 next_slot. Ported from vexor-next b9c68f4
+    // (2026-07-30): the prior version omitted the Option tag and pinned
+    // block_count==2048, so it rejected the REAL 131,097-byte on-chain
+    // layout (tag + 16384 blocks + num_bits + next_slot) outright.
+    if (b.len < 1) return error.InvalidLayout;
+    if (b[0] != 1) return error.InvalidLayout; // bincode Option tag: 1 = Some
+    if (b.len < 9) return error.InvalidLayout;
+    const block_count = std.mem.readInt(u64, b[1..9], .little);
     if (block_count != SLOT_HISTORY_BITVEC_BLOCKS) return error.InvalidLayout;
     const bits_bytes = block_count * 8;
-    if (b.len < 8 + bits_bytes + 8) return error.InvalidLayout;
-    // SAFETY: bytes are aligned at the source-of-truth layer and copied via dupe();
-    // we re-interpret as u64 little-endian. Use ptrCast on the duplicated buffer.
-    const bits_ptr: [*]const u64 = @ptrCast(@alignCast(b.ptr + 8));
-    const bits = bits_ptr[0..@intCast(block_count)];
-    const next_slot = std.mem.readInt(u64, b[8 + bits_bytes ..][0..8], .little);
-    return .{ .bits = bits, .next_slot = next_slot };
+    const blocks_end = 9 + bits_bytes; // start of the trailing num_bits field
+    // block_count is pinned to the fixed constant SLOT_HISTORY_BITVEC_BLOCKS
+    // above, so (unlike decodeSlotHashes/decodeStakeHistory, which are
+    // legitimately variable-length) the total wire size here is fully
+    // deterministic: exactly SLOT_HISTORY_SIZE (131,097) bytes. An exact
+    // check rejects oversized buffers, not just truncated ones — a
+    // lower-bound-only `<` would silently accept trailing garbage past the
+    // real payload.
+    if (b.len != blocks_end + 8 + 8) return error.InvalidLayout;
+
+    // Zero-copy: `.blocks` is a sub-slice of the caller's buffer (itself a
+    // sub-slice of SysvarCache's owned slot_history_bytes — see
+    // populateFromBank), not a separate allocation. Offset 9 (1-byte Option
+    // tag + 8-byte len prefix) is NOT u64-aligned, so `SlotHistory.block()`
+    // reads each word via `std.mem.readInt` rather than a pointer-cast view,
+    // which would be misaligned UB the moment the backing allocation isn't
+    // 8-byte-aligned at that offset.
+    const blocks = b[9..blocks_end];
+    // num_bits (the SlotHistory struct's own BitVec `len` field, i.e. the
+    // logical bit count — MAX_ENTRIES for a fully-initialised sysvar) is part
+    // of the wire format and validated by length above; it is not otherwise
+    // consumed here — callers use the decoded bit slice directly.
+    const next_slot = std.mem.readInt(u64, b[blocks_end + 8 ..][0..8], .little);
+    return .{ .blocks = blocks, .next_slot = next_slot };
+}
+
+// KAT (a) — 2026-07-30, ported from vexor-next b9c68f4: decodeSlotHistory
+// must accept the REAL on-chain layout: tag(1) + block_count(16384) +
+// 16384×u64 blocks + num_bits + next_slot, total 131,097 bytes. Pinned
+// regression sentinel for the SLOT_HISTORY_BITVEC_BLOCKS=2048/no-tag bug
+// that rejected every real on-chain SlotHistory account.
+test "decodeSlotHistory KAT: synthetic REAL-layout 131,097-byte buffer decodes blockCount==16384 + next_slot" {
+    const alloc = std.testing.allocator;
+    const buf = try alloc.alloc(u8, SLOT_HISTORY_SIZE);
+    defer alloc.free(buf);
+    try std.testing.expectEqual(@as(usize, 131_097), buf.len);
+
+    buf[0] = 1; // bincode Option tag: Some
+    std.mem.writeInt(u64, buf[1..9], SLOT_HISTORY_BITVEC_BLOCKS, .little);
+    const blocks_end = 9 + SLOT_HISTORY_BITVEC_BLOCKS * 8;
+    @memset(buf[9..blocks_end], 0);
+    // Mark a couple of blocks non-zero so this isn't a degenerate all-zero KAT.
+    std.mem.writeInt(u64, buf[9..][0..8], 0xDEAD_BEEF, .little);
+    std.mem.writeInt(u64, buf[9 + 100 * 8 ..][0..8], 0x1234, .little);
+    std.mem.writeInt(u64, buf[blocks_end..][0..8], SLOT_HISTORY_BITVEC_BLOCKS * 64, .little); // num_bits
+    std.mem.writeInt(u64, buf[blocks_end + 8 ..][0..8], 424748881, .little); // next_slot
+
+    const SlotHistoryKatBank = struct {
+        history: []const u8,
+        pub fn getSlotHistoryBytes(self: *const @This()) ?[]const u8 {
+            return self.history;
+        }
+    };
+    const bank = SlotHistoryKatBank{ .history = buf };
+
+    var cache = SysvarCache.init(alloc);
+    defer cache.deinit();
+    try cache.populateFromBank(&bank);
+
+    const hist = try cache.getSlotHistory();
+    try std.testing.expectEqual(@as(usize, 16384), hist.blockCount());
+    try std.testing.expectEqual(@as(u64, 0xDEAD_BEEF), hist.block(0));
+    try std.testing.expectEqual(@as(u64, 0x1234), hist.block(100));
+    try std.testing.expectEqual(@as(u64, 424748881), hist.next_slot);
+}
+
+// KAT (b) — regression sentinel: the STALE pre-fix layout (no Option tag,
+// 2048 blocks) must now be REJECTED, not silently accepted. Before
+// 2026-07-30 this exact byte shape decoded "successfully" (that was the
+// bug — it happily accepted a layout that no real on-chain account ever
+// has, and rejected the real 131,097-byte account instead).
+test "decodeSlotHistory KAT: stale pre-fix layout (no tag, 2048 blocks) is now REJECTED" {
+    const alloc = std.testing.allocator;
+    const stale_size = 8 + 2048 * 8 + 8;
+    const buf = try alloc.alloc(u8, stale_size);
+    defer alloc.free(buf);
+    std.mem.writeInt(u64, buf[0..8], 2048, .little); // old (wrong) block_count field, no Option tag
+    @memset(buf[8 .. 8 + 2048 * 8], 0);
+    std.mem.writeInt(u64, buf[8 + 2048 * 8 ..][0..8], 42, .little);
+
+    const SlotHistoryKatBank = struct {
+        history: []const u8,
+        pub fn getSlotHistoryBytes(self: *const @This()) ?[]const u8 {
+            return self.history;
+        }
+    };
+    const bank = SlotHistoryKatBank{ .history = buf };
+
+    var cache = SysvarCache.init(alloc);
+    defer cache.deinit();
+    try cache.populateFromBank(&bank); // populateOneTolerant succeeds (raw bytes copied)
+
+    // Decode itself must have failed and left the typed view unpopulated —
+    // populateFromBank's per-sysvar isolation swallows the InvalidLayout.
+    try std.testing.expectError(error.SysvarNotPopulated, cache.getSlotHistory());
 }
 
 fn decodeStakeHistory(alloc: std.mem.Allocator, b: []const u8) SysvarError![]const StakeHistoryEntry {

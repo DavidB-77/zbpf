@@ -940,9 +940,14 @@ fn executeDeactivate(ctx: *InvokeContext) Error!void {
 // MODULE-BOUNDARY NOTE: vex_bpf2 cannot @import vex_svm. This block is a VERBATIM
 // port of Bank.getStakeActivationStatus + lookupHistory + warmupCooldownRate
 // (vex_svm/bank.zig:2015-2255), proven v5-correct (carrier #16). The float math
-// (warmup @intFromFloat, cooldown lossyCast, @max(_,1), saturating sub, base =
+// (warmup + cooldown lossyCast, @max(_,1), saturating sub, base =
 // e.effective only) is preserved EXACTLY — any drift here is a silent bank_hash
-// carrier. `history` is typed as the bpf2 SysvarCache StakeHistoryEntry (extern
+// carrier. 2026-07-30 (ported from vexor-next b9c68f4): the warmup arm moved
+// @intFromFloat → lossyCast, paired with the sysvar_cache.zig decodeSlotHistory
+// fix in the same patch (an out-of-range f64 is unchecked illegal behaviour in
+// ReleaseFast — lossyCast saturates instead, matching the cooldown arm's
+// existing pattern below); if you change one, change the other. `history` is
+// typed as the bpf2 SysvarCache StakeHistoryEntry (extern
 // struct with the same {epoch,effective,activating,deactivating} u64 fields in
 // the same order — confirmed sysvar_cache.zig:226), so no second struct/copy.
 //
@@ -1007,7 +1012,19 @@ fn getStakeActivationStatus(
                 const weight: f64 = @as(f64, @floatFromInt(remaining)) /
                     @as(f64, @floatFromInt(e.activating));
                 const newly_effective_cluster: f64 = @as(f64, @floatFromInt(e.effective)) * warmupCooldownRate(epoch + 1, new_rate_activation_epoch);
-                const newly_effective: u64 = @max(@as(u64, @intFromFloat(weight * newly_effective_cluster)), 1);
+                // 2026-07-30 (ported from vexor-next b9c68f4, agave-behavior-
+                // extractor verdict): `@intFromFloat` is illegal behaviour
+                // (not a checked trap) on a value outside u64's range in
+                // ReleaseFast — ReleaseFast strips the UBSan-style trap that
+                // Debug/ReleaseSafe would use to catch it, so an out-of-range
+                // float here would silently produce garbage instead of
+                // failing loudly. `std.math.lossyCast` saturates instead,
+                // matching the cooldown arm's existing pattern immediately
+                // below. Same `@max(..., 1)` floor semantics. Same-patch
+                // mandatory with the decodeSlotHistory fix in sysvar_cache.zig
+                // — that fix is what arms this line (a real, non-empty
+                // StakeHistory) for the first time.
+                const newly_effective: u64 = @max(1, std.math.lossyCast(u64, weight * newly_effective_cluster));
                 current_effective += newly_effective;
                 if (current_effective >= stake) {
                     current_effective = stake;
@@ -1075,6 +1092,18 @@ fn getStakeActivationStatus(
 /// sysvar is absent (mirrors native's `catch &[_]...{}`). In production the
 /// bpf2 SysvarCache is populated via bank_sysvar_adapter.getStakeHistoryBytes,
 /// which returns the real on-chain StakeHistory account bytes.
+///
+/// ⚠ FOOTGUN (ported doc, 2026-07-30, vexor-next b9c68f4): this `catch
+/// return &.{}` is exactly the swallow that hid vexor's SlotHistory decoder
+/// bug for as long as it went unnoticed. When `error.SysvarNotPopulated`
+/// fires, this turns a plumbing failure into a wrong-but-successful merge:
+/// getMergeKind() sees an empty `history`, so any warming/cooling delegation
+/// misclassifies as FullyActive (see getStakeActivationStatus — an empty
+/// history makes the warmup/cooldown while-loop a single-iteration
+/// `entry == null` fallthrough that jumps straight to the fully-warmed/
+/// fully-cooled state). A future SlotHistory/StakeHistory plumbing
+/// regression in this decoder would reproduce the same silent
+/// misclassification here.
 fn stakeHistory(ctx: *InvokeContext) []const StakeHistoryEntry {
     const sh = ctx.sysvar_cache.getStakeHistory() catch return &.{};
     return sh.entries;
@@ -5682,4 +5711,55 @@ test "M9 stake: GetMinimumDelegation ignores trailing ix bytes + needs no signer
     try execute(h.ctx, &ix);
     try t.expectEqual(@as(usize, 8), h.ctx.tx.return_data.data.items.len);
     try t.expectEqual(@as(u64, 1_000_000_000), std.mem.readInt(u64, h.ctx.tx.return_data.data.items[0..8], .little));
+}
+
+// ── KATs (b)/(c) — 2026-07-30, ported from vexor-next b9c68f4 (agave-
+// behavior-extractor verdict, VEX_STAKE_BPF merge divergence): the
+// SlotHistory decoder bug (sysvar_cache.zig) made getMergeKind() see an
+// EMPTY StakeHistory whenever the source SlotHistory failed to decode,
+// misclassifying warming/cooling stake as FullyActive. These two KATs pin
+// BOTH sides directly against getMergeKind/getStakeActivationStatus (no
+// dispatch/harness plumbing needed — both are file-private and reachable
+// from same-file tests):
+//   (b) the REAL epoch-995 StakeHistory entry classifies the source as
+//       TRANSIENT (0xFF), with the exact warmup-curve split the extractor
+//       verified (effective=646367975603 / activating=353629741517).
+//   (c) the SAME source against an EMPTY history — i.e. the bug's actual
+//       runtime behavior before the fix — returns FullyActive(2) instead.
+//       This arm is a PINNED REGRESSION SENTINEL documenting the bug's
+//       mechanism, not a spec.
+test "M9 stake: getMergeKind epoch-995 StakeHistory — TRANSIENT via real warmup curve (KAT b)" {
+    const t = std.testing;
+    var data: [200]u8 = std.mem.zeroes([200]u8);
+    std.mem.writeInt(u32, data[0..4], STAKE_DISC_STAKE, .little);
+    std.mem.writeInt(u64, data[STAKE_OFF_DELEGATION_STAKE..][0..8], 999997717120, .little);
+    std.mem.writeInt(u64, data[STAKE_OFF_ACTIVATION_EPOCH..][0..8], 995, .little);
+    std.mem.writeInt(u64, data[STAKE_OFF_DEACTIVATION_EPOCH..][0..8], MAXU64, .little); // deactivation: NEVER
+
+    const history = [_]StakeHistoryEntry{
+        .{ .epoch = 995, .effective = 348688654818649499, .activating = 48551148071777235, .deactivating = 1286667967422554 },
+    };
+
+    // Pin the exact curve split before checking the classification derived from it.
+    const status = getStakeActivationStatus(995, MAXU64, 999997717120, 996, &history, 0);
+    try t.expectEqual(@as(u64, 646367975603), status.effective);
+    try t.expectEqual(@as(u64, 353629741517), status.activating);
+    try t.expectEqual(@as(u64, 0), status.deactivating);
+    try t.expectEqual(@as(u64, 999997717120), status.effective + status.activating); // conservation
+
+    try t.expectEqual(@as(u8, 0xFF), getMergeKind(&data, 996, &history));
+}
+
+test "M9 stake: getMergeKind SAME source vs EMPTY StakeHistory — FullyActive (KAT c, bug sentinel)" {
+    const t = std.testing;
+    var data: [200]u8 = std.mem.zeroes([200]u8);
+    std.mem.writeInt(u32, data[0..4], STAKE_DISC_STAKE, .little);
+    std.mem.writeInt(u64, data[STAKE_OFF_DELEGATION_STAKE..][0..8], 999997717120, .little);
+    std.mem.writeInt(u64, data[STAKE_OFF_ACTIVATION_EPOCH..][0..8], 995, .little);
+    std.mem.writeInt(u64, data[STAKE_OFF_DEACTIVATION_EPOCH..][0..8], MAXU64, .little);
+
+    // Empty history == what `stakeHistory()`'s `catch return &.{}` produces
+    // whenever the SlotHistory/StakeHistory decode chain fails upstream.
+    const empty_history: []const StakeHistoryEntry = &.{};
+    try t.expectEqual(@as(u8, 2), getMergeKind(&data, 996, empty_history)); // FullyActive — WRONG, but was the observed behavior
 }
