@@ -2217,8 +2217,20 @@ fn solGetEpochStake(ic: *InvokeContext, vote_pk_addr: u64, _: u64, _: u64, _: u6
     //                  = 100 + 0 + 10 = 110.
     if (vote_pk_addr == 0) {
         ic.consumeCompute(CuCost.syscall_base_cost) catch return error.M6_ConsumeOverflow;
-        // agave: addr=0 → return total active stake. Wave 4 hooks bank.
-        return 0;
+        // F763 fix (2026-07-30, ported from vexor-next 1631baa, SIMD-0133):
+        // agave: addr=0 → return total active stake for the CURRENT epoch
+        // (Bank::get_current_epoch_total_stake, bank.rs:6146-6148). PERF: the
+        // reduction is LAZY — computed via `epoch_total_stake_fn` only on
+        // the first call this dispatch, then cached on `ic` so repeat calls
+        // (this dispatch, any CPI depth) don't re-sum. 0 when unwired
+        // (zbpf has no bank/epoch-stakes source of its own — see the field
+        // doc on InvokeContext), identical to the pre-fix stub.
+        if (ic.epoch_total_stake) |cached| return cached;
+        const total_ctx = ic.epoch_vote_stake_ctx orelse return 0;
+        const total_fn = ic.epoch_total_stake_fn orelse return 0;
+        const total = total_fn(total_ctx);
+        ic.epoch_total_stake = total;
+        return total;
     }
     const pubkey_component = if (CuCost.cpi_bytes_per_unit == 0)
         std.math.maxInt(u64)
@@ -2226,9 +2238,17 @@ fn solGetEpochStake(ic: *InvokeContext, vote_pk_addr: u64, _: u64, _: u64, _: u6
         @as(u64, @sizeOf([32]u8)) / CuCost.cpi_bytes_per_unit;
     const cost = CuCost.syscall_base_cost +| pubkey_component +| CuCost.mem_op_base_cost;
     ic.consumeCompute(cost) catch return error.M6_ConsumeOverflow;
-    _ = try translateType(ic, [32]u8, vote_pk_addr);
-    // No epoch-stake source wired yet; honestly return 0.
-    return 0;
+    const vote_pk = try translateType(ic, [32]u8, vote_pk_addr);
+    // F763 fix (2026-07-30, ported from vexor-next 1631baa, SIMD-0133):
+    // agave: per-vote-account CURRENT-epoch stake lookup
+    // (get_current_epoch_vote_accounts().get(addr).map(|(s,_)| *s)
+    // .unwrap_or(0), bank.rs:6150-6156) — 0 for an absent/never-staked vote
+    // account is a LEGITIMATE Agave-matching answer, not a stub. Null hooks
+    // (zbpf has no bank/epoch-stakes source wired — see InvokeContext field
+    // doc) resolve to 0, same as before this fix.
+    const f = ic.epoch_vote_stake_fn orelse return 0;
+    const c = ic.epoch_vote_stake_ctx orelse return 0;
+    return f(c, vote_pk.*);
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -2792,4 +2812,169 @@ test "FIX 2: traitInvoke maps M6_ConsumeOverflow to SyscallComputeBudgetExceeded
     var dummy_ic: InvokeContext = undefined;
     const result = traitInvoke(@ptrCast(&registry), @ptrCast(&dummy_ic), 0, 0, 0, 0, 0, 0);
     try std.testing.expectError(error.SyscallComputeBudgetExceeded, result);
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// F763 (SIMD-0133, 2026-07-30, ported from vexor-next 1631baa) —
+// sol_get_epoch_stake wired to the opaque (ctx, fn) hook pair on
+// InvokeContext. Both branches previously hardcoded `return 0`. These KATs
+// cover the total-stake query (lazy + cached), a known/absent vote-account
+// query, and the unwired (no hooks — zbpf's actual current state, see the
+// InvokeContext field doc) case. `ic` fields other than the ones touched by
+// solGetEpochStake are left `undefined`, same idiom as "FIX 2" above — this
+// function never dereferences `ic.tx` / `ic.sysvar_cache` / `ic.instruction_
+// stack`.
+// ──────────────────────────────────────────────────────────────────────────────
+
+const F763StakeTable = struct {
+    fn lookup(ctx: *const anyopaque, vote_pubkey: [32]u8) u64 {
+        const table: *const [2]struct { pk: [32]u8, stake: u64 } = @ptrCast(@alignCast(ctx));
+        for (table.*) |entry| {
+            if (std.mem.eql(u8, &entry.pk, &vote_pubkey)) return entry.stake;
+        }
+        return 0;
+    }
+};
+
+// PERF reshape (mirrors vexor's auditor-required change): the total-stake
+// reduction must be LAZY (only summed on the syscall's first actual
+// invocation) and then CACHED on the InvokeContext for the rest of the
+// dispatch. This hook counts its own calls so the KAT below can assert both
+// properties.
+const F763TotalHook = struct {
+    var call_count: u32 = 0;
+    fn total(ctx: *const anyopaque) u64 {
+        call_count += 1;
+        const val: *const u64 = @ptrCast(@alignCast(ctx));
+        return val.*;
+    }
+};
+
+test "F763: sol_get_epoch_stake — null addr lazily sums via hook on first call, caches thereafter" {
+    const t = std.testing;
+    var ic: InvokeContext = undefined;
+    ic.compute_remaining = 10_000;
+    ic.epoch_total_stake = null;
+    ic.epoch_vote_stake_ctx = null;
+    ic.epoch_vote_stake_fn = null;
+    ic.epoch_total_stake_fn = null;
+    ic.mm = null;
+
+    F763TotalHook.call_count = 0;
+    const total_value: u64 = 424_242;
+    ic.epoch_vote_stake_ctx = @ptrCast(&total_value);
+    ic.epoch_total_stake_fn = &F763TotalHook.total;
+
+    const r1 = try solGetEpochStake(&ic, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(u64, 424_242), r1);
+    try t.expectEqual(@as(u64, 10_000 - CuCost.syscall_base_cost), ic.compute_remaining);
+    try t.expectEqual(@as(u32, 1), F763TotalHook.call_count);
+
+    // Second call this dispatch: must return the CACHED value, not call the
+    // reduction hook again (call_count stays 1).
+    ic.compute_remaining = 10_000;
+    const r2 = try solGetEpochStake(&ic, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(u64, 424_242), r2);
+    try t.expectEqual(@as(u32, 1), F763TotalHook.call_count);
+}
+
+test "F763: sol_get_epoch_stake — known vote account returns its current-epoch stake" {
+    const t = std.testing;
+    var ic: InvokeContext = undefined;
+    ic.compute_remaining = 10_000;
+    ic.epoch_total_stake = null;
+    ic.epoch_vote_stake_ctx = null;
+    ic.epoch_vote_stake_fn = null;
+    ic.epoch_total_stake_fn = null;
+
+    const known_pk = [_]u8{7} ** 32;
+    const table = [2]struct { pk: [32]u8, stake: u64 }{
+        .{ .pk = known_pk, .stake = 1_500_000 },
+        .{ .pk = [_]u8{9} ** 32, .stake = 999 },
+    };
+    ic.epoch_vote_stake_ctx = @ptrCast(&table);
+    ic.epoch_vote_stake_fn = &F763StakeTable.lookup;
+
+    var heap_buf: [64]u8 = undefined;
+    @memcpy(heap_buf[0..32], &known_pk);
+    var regions = [_]memory.Region{
+        memory.Region.fromConst(memory.MM_BYTECODE_START, &.{}),
+        memory.Region.fromConst(memory.MM_RODATA_START, &.{}),
+        memory.Region.fromConst(memory.MM_STACK_START, &.{}),
+        memory.Region.fromSlice(memory.MM_HEAP_START, &heap_buf),
+    };
+    var mm = try AlignedMemoryMap.init(t.allocator, regions[0..]);
+    defer mm.deinit();
+    ic.mm = @ptrCast(&mm);
+
+    const r = try solGetEpochStake(&ic, memory.MM_HEAP_START, 0, 0, 0, 0);
+    try t.expectEqual(@as(u64, 1_500_000), r);
+    const pubkey_component = @as(u64, @sizeOf([32]u8)) / CuCost.cpi_bytes_per_unit;
+    const expected_cost = CuCost.syscall_base_cost +| pubkey_component +| CuCost.mem_op_base_cost;
+    try t.expectEqual(@as(u64, 10_000) - expected_cost, ic.compute_remaining);
+}
+
+test "F763: sol_get_epoch_stake — absent vote account returns 0 (legitimate answer, not a stub)" {
+    const t = std.testing;
+    var ic: InvokeContext = undefined;
+    ic.compute_remaining = 10_000;
+    ic.epoch_total_stake = null;
+    ic.epoch_vote_stake_ctx = null;
+    ic.epoch_vote_stake_fn = null;
+    ic.epoch_total_stake_fn = null;
+
+    const table = [2]struct { pk: [32]u8, stake: u64 }{
+        .{ .pk = [_]u8{7} ** 32, .stake = 1_500_000 },
+        .{ .pk = [_]u8{9} ** 32, .stake = 999 },
+    };
+    ic.epoch_vote_stake_ctx = @ptrCast(&table);
+    ic.epoch_vote_stake_fn = &F763StakeTable.lookup;
+
+    var heap_buf: [64]u8 = undefined;
+    const unstaked_pk = [_]u8{42} ** 32; // not in table
+    @memcpy(heap_buf[0..32], &unstaked_pk);
+    var regions = [_]memory.Region{
+        memory.Region.fromConst(memory.MM_BYTECODE_START, &.{}),
+        memory.Region.fromConst(memory.MM_RODATA_START, &.{}),
+        memory.Region.fromConst(memory.MM_STACK_START, &.{}),
+        memory.Region.fromSlice(memory.MM_HEAP_START, &heap_buf),
+    };
+    var mm = try AlignedMemoryMap.init(t.allocator, regions[0..]);
+    defer mm.deinit();
+    ic.mm = @ptrCast(&mm);
+
+    const r = try solGetEpochStake(&ic, memory.MM_HEAP_START, 0, 0, 0, 0);
+    try t.expectEqual(@as(u64, 0), r);
+}
+
+test "F763: sol_get_epoch_stake — unwired InvokeContext (zbpf's actual current state, no epoch-stakes source) both branches 0" {
+    const t = std.testing;
+    var ic: InvokeContext = undefined;
+    ic.compute_remaining = 10_000;
+    // Fields left at their InvokeContext defaults (null) -- zbpf has no
+    // bank/AccountsDb caller that ever sets these today. Byte-identical to
+    // the pre-fix always-0 stub.
+    ic.epoch_total_stake = null;
+    ic.epoch_vote_stake_ctx = null;
+    ic.epoch_vote_stake_fn = null;
+    ic.epoch_total_stake_fn = null;
+
+    const total = try solGetEpochStake(&ic, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(u64, 0), total);
+
+    ic.compute_remaining = 10_000;
+    var heap_buf: [64]u8 = undefined;
+    @memset(heap_buf[0..32], 0xAB);
+    var regions = [_]memory.Region{
+        memory.Region.fromConst(memory.MM_BYTECODE_START, &.{}),
+        memory.Region.fromConst(memory.MM_RODATA_START, &.{}),
+        memory.Region.fromConst(memory.MM_STACK_START, &.{}),
+        memory.Region.fromSlice(memory.MM_HEAP_START, &heap_buf),
+    };
+    var mm = try AlignedMemoryMap.init(t.allocator, regions[0..]);
+    defer mm.deinit();
+    ic.mm = @ptrCast(&mm);
+
+    const per_acct = try solGetEpochStake(&ic, memory.MM_HEAP_START, 0, 0, 0, 0);
+    try t.expectEqual(@as(u64, 0), per_acct);
 }

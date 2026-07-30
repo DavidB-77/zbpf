@@ -434,6 +434,50 @@ pub const InvokeContext = struct {
     disable_zk_elgamal_proof_program_active: bool = false,
     reenable_zk_elgamal_proof_program_active: bool = false,
 
+    /// F763 (SIMD-0133 sol_get_epoch_stake) — ported 2026-07-30 from
+    /// vexor-next commit 1631baa. Current-epoch stake data, meant to be
+    /// threaded from a live AccountsDb/bank's epoch_stakes table for the
+    /// bank's CURRENT epoch ONLY — mirrors Agave's
+    /// Bank::get_current_epoch_total_stake / get_current_epoch_vote_accounts
+    /// (runtime/src/bank.rs:6146-6156), which read the frozen epoch-boundary-
+    /// computed table for `bank.epoch()`, never a live/mutating view. Read by
+    /// vex_bpf2/syscalls.zig's `solGetEpochStake`.
+    ///
+    /// ⚠ zbpf STATUS (2026-07-30): zbpf has no bank / AccountsDb / epoch-
+    /// stakes source of its own (it is a standalone BPF VM, not the full
+    /// validator) — nothing in this repo currently sets these four fields to
+    /// non-null. This is the STRUCTURE of vexor's fix (the hook shape +
+    /// solGetEpochStake reading through it) ported faithfully; the
+    /// PLUMBING that populates the hooks from a real epoch-stakes table
+    /// lives in vexor's v2_dispatch.zig/instruction_dispatch.zig and has NO
+    /// zbpf equivalent to port it to. Until a caller wires these fields,
+    /// `solGetEpochStake` returns 0 for both branches — byte-identical to
+    /// the pre-fix stub, and matching vexor's own documented behavior for
+    /// an unwired InvokeContext (pre-boot / test harness). This is NOT a
+    /// silent wrong-value stub: 0-when-unwired is the same explicit,
+    /// documented fallback vexor itself uses.
+    ///
+    /// PERF (mirrors vexor's auditor-required reshape): the total-stake
+    /// reduction over the epoch's vote-account table is O(vote-account-
+    /// count) — too expensive to run unconditionally on every dispatch. So
+    /// `epoch_total_stake` is a LAZY CACHE (`null` = not yet computed this
+    /// dispatch): `solGetEpochStake`'s addr==0 branch calls
+    /// `epoch_total_stake_fn` on first invocation only, caches the result
+    /// here, and every subsequent call (this dispatch, any CPI depth)
+    /// returns the cached value with no re-summation.
+    /// `epoch_total_stake_fn`/`epoch_vote_stake_fn`/`epoch_vote_stake_ctx`
+    /// are an opaque hook pair (`*anyopaque` + free fns, same idiom as
+    /// `mm`/`cpi_*` below) rather than a typed slice, so invoke_ctx does not
+    /// need to import any concrete epoch-stakes type. `epoch_vote_stake_fn`
+    /// (per-vote-account lookup, uncached — every call re-runs the hook)
+    /// returns 0 for an absent/never-staked vote account — a legitimate
+    /// Agave-matching answer, not a stub; both hooks null resolves to 0,
+    /// byte-identical to the pre-fix always-0 stub for that case.
+    epoch_total_stake: ?u64 = null,
+    epoch_vote_stake_ctx: ?*const anyopaque = null,
+    epoch_vote_stake_fn: ?*const fn (ctx: *const anyopaque, vote_pubkey: [32]u8) u64 = null,
+    epoch_total_stake_fn: ?*const fn (ctx: *const anyopaque) u64 = null,
+
     /// (M6 RFC `RFC-invoke-ctx-syscall-bindings.md`) Active memory map for
     /// syscall pointer translation. `*anyopaque` to break the otherwise
     /// circular dep `invoke_ctx ⇄ memory`. Bound by the interpreter
