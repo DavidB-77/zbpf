@@ -22,8 +22,9 @@ pub fn build(b: *std.Build) void {
 
     // BLS12-381 (SIMD-0388) is real here now (M5, 2026-07-17), not the old
     // M1 stub -- src/crypto/bls12_381_syscall.zig calls the vendored blst C
-    // (byte-identical copy of the live tree's vendor/blst; same recipe as
-    // that tree's `bls_pop` module: include path + server.c + assembly.S +
+    // (blst 0.3.16 plus upstream supranational/blst a3c15d6a6c, the
+    // zero-length salt guard for CVE-2026-2681; same recipe as the live
+    // tree's `bls_pop` module: include path + server.c + assembly.S +
     // linkLibC, attached ONCE to crypto_shim so it propagates to every
     // consumer transitively -- do NOT re-attach to zbpf/lib/tests below,
     // that double-links duplicate blst symbols (see live tree's build.zig
@@ -80,6 +81,7 @@ pub fn build(b: *std.Build) void {
         // above (Zig 0.15's module-path sandboxing); filters scope execution
         // to zk_elgamal_proof_program.zig's own KATs.
         .{ .name = "test-zk-elgamal", .root = "src/vm/builtins_resolver.zig", .filters = &.{"M9 zk_elgamal"}, .desc = "conformance-grind gate (2026-07-18): disable_zk_elgamal_proof_program / reenable_zk_elgamal_proof_program feature-gate short-circuit, zero CU, before parsing" },
+        .{ .name = "test-blst-keygen", .root = "src/test_blst_keygen_cve_2026_2681.zig", .desc = "vendored blst keygen guard (CVE-2026-2681, upstream a3c15d6a6c): zero-length salt does not crash; normal keygen vectors pinned" },
         .{ .name = "test-bls", .root = "src/crypto/bls12_381_syscall.zig", .desc = "conformance-grind gate (2026-07-18): pairingMap G2=infinity KAT (bls/*_575397.fix hypothesis) + mixed real/infinity pair + all-real 2-pair bilinearity regression" },
     };
 
