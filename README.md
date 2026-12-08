@@ -635,10 +635,10 @@ are marked inline in the deferred list and the [Roadmap](#roadmap).
   exposes no `-D` options — trimming `zksdk/` out of the build for
   size-sensitive embedders who never touch confidential transfers is an
   unimplemented idea, not a documented flag.
-- **Fifteen test targets, not a full per-module breakdown.** `zig build test`
-  builds all fifteen (`test-hello` through `test-bls`; see
+- **Seventeen test targets, not a full per-module breakdown.** `zig build test`
+  builds all seventeen (`test-hello` through `test-bls`; see
   [TESTING.md](TESTING.md) for the full list); each pulls in every `test`
-  block reachable through `zbpf`'s import graph (1065 tests total as of this
+  block reachable through `zbpf`'s import graph (1100 tests total as of this
   writing), but there is not yet a per-module test-target matrix. See
   [TESTING.md](TESTING.md) for the full breakdown and the CU-regression
   deliberate-update-vs-regression workflow.
@@ -793,7 +793,7 @@ detail lives in two dedicated guides:
   CU-regression table, and the deliberate-update-vs-regression workflow.
 
 ```sh
-zig build test     # build + run all 15 test targets (see TESTING.md)
+zig build test     # build + run all 17 test targets (see TESTING.md)
 zig build          # builds the static zbpf library (compile-checks the whole VM graph)
 zig fmt --check .   # formatting gate
 ```
@@ -806,11 +806,11 @@ a standing rule, applied even when the validator is down:
 nice -n 19 ionice -c3 taskset -c 28-31 zig build test
 ```
 
-As of this writing, at the current (conformance-grind) phase, `zig build test` reports **`1065/1065 tests passed`**
-across 15 targets:
+As of this writing, at the current (conformance-grind) phase, `zig build test` reports **`1100/1100 tests passed`**
+across 17 targets:
 
 ```
-Build Summary: 31/31 steps succeeded; 1065/1065 tests passed
+Build Summary: 37/37 steps succeeded; 1100/1100 tests passed
 [ZBPF-HELLO-KAT]       sbpf=v0 err=null r0=0 consumed_cu=105 logs=1 muts=0
 [ZBPF-COUNTER-KAT]     sbpf=v0 err=null r0=0 consumed_cu=153 logs=1 muts=2
 [ZBPF-CPI-MOCK]        err=null r0=0 cu=1122 logs=1 dispatched=1

@@ -13,6 +13,7 @@
 //! sol_invoke_signed_* dispatch closure.
 
 const std = @import("std");
+const vex_crypto = @import("vex_crypto");
 const memory = @import("memory.zig");
 const serialize = @import("serialize.zig");
 const interpreter = @import("interpreter.zig");
@@ -1588,10 +1589,11 @@ pub fn createProgramAddress(seeds: []const []const u8, program_id: Pubkey32) err
     h.update(PDA_MARKER);
     var out: Pubkey32 = undefined;
     h.final(&out);
-    // On-curve check (off-curve is REQUIRED for PDAs).
-    // std.crypto.ecc.Edwards25519.fromBytes returns NotInCurve on off-curve.
-    _ = std.crypto.ecc.Edwards25519.fromBytes(out) catch return out;
-    return error.M7_PdaInvalid;
+    // On-curve check (off-curve is REQUIRED for PDAs). Agave:
+    // `bytes_are_curve_point` = dalek decompress().is_some(); same rule via
+    // the dalek-exact decoder in src/crypto/edwards_decode.zig, never the standard library decoder.
+    if (vex_crypto.edwards_decode.isOnCurve(out)) return error.M7_PdaInvalid;
+    return out;
 }
 
 /// For each PDA-derived signer in `signers`, find the matching CallerAccount

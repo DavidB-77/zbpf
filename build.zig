@@ -64,6 +64,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-determinism", .root = "src/test_determinism.zig", .desc = "M2 gate: same inputs → identical result + CU across repeated runs" },
         .{ .name = "test-builtins-bridge", .root = "src/test_builtins_bridge_kat.zig", .desc = "M3 gate: real builtins bridge — ComputeBudget CPI + System Transfer + vendored builtin KATs" },
         .{ .name = "test-builtins-parity", .root = "src/test_builtins_parity.zig", .desc = "M3 gate: cross-run parity — exact CU + byte-for-byte post-state vs the in-tree engine reference" },
+        .{ .name = "test-edwards-decode", .root = "src/crypto/edwards_decode_kat.zig", .desc = "Edwards25519 point decoder: real curve25519-dalek / Agave vectors (5,261 decode, 274 precompile)" },
+        .{ .name = "test-curve25519", .root = "src/vm/curve25519_kat_test.zig", .desc = "sol_curve_group_op / multiscalar_mul / validate decode KATs through the dalek-exact Edwards decoder" },
         .{ .name = "test-precompiles", .root = "src/vm/precompiles.zig", .desc = "M2.3 gate (vexor-conformance): Ed25519/secp256k1/secp256r1 precompile dispatch, calling the real vex_crypto-identical verify functions" },
         .{ .name = "test-memory", .root = "src/vm/memory.zig", .desc = "Lane F gate (2026-07-17): gapped Region.translate multi-frame-crossing access matches agave/FD canonical bounds, not an extra non-canonical frame-boundary check" },
         .{ .name = "test-syscalls", .root = "src/vm/syscalls.zig", .desc = "conformance-grind gate (2026-07-18): G1 sol_try_find_program_address output-overlap check, G2 MAX_SEEDS off-by-one, G3 sol_log_ UTF-8 validation" },

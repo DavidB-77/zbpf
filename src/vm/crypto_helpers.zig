@@ -23,9 +23,30 @@
 //! 0=add, 1=sub, 2=mul. Anything else is rejected with M6_CurveInvalidGroupOp.
 
 const std = @import("std");
+const edwards_decode = @import("vex_crypto").edwards_decode;
 
 pub const Edwards25519 = std.crypto.ecc.Edwards25519;
 pub const Ristretto255 = std.crypto.ecc.Ristretto255;
+
+/// Decode an Edwards25519 syscall operand the way Agave does
+/// (`CompressedEdwardsY::decompress` in solana-curve25519): non-canonical y
+/// accepted, x = 0 with the sign bit set accepted. This is Vexor's own
+/// dalek-exact decoder; `std.crypto.ecc.Edwards25519.fromBytes` must not be
+/// used for consensus decoding (its accept set differs between Zig versions).
+pub fn decodeEdwards(bytes: [32]u8) error{InvalidPoint}!Edwards25519 {
+    return edwards_decode.decode(bytes) catch error.InvalidPoint;
+}
+
+/// Decode a point operand of the curve the syscall was called for. Edwards
+/// goes through `decodeEdwards`; Ristretto keeps the standard library
+/// Ristretto255 decoder (a different encoding, with its own rules).
+fn decodePoint(comptime T: type, bytes: [32]u8) error{InvalidPoint}!T {
+    return switch (T) {
+        Edwards25519 => decodeEdwards(bytes),
+        Ristretto255 => Ristretto255.fromBytes(bytes) catch error.InvalidPoint,
+        else => @compileError("decodePoint expects Edwards25519 or Ristretto255"),
+    };
+}
 
 pub const CurveId = enum(u64) {
     edwards = 0,
@@ -116,8 +137,8 @@ pub fn edwardsGroupOp(
     if (T != Edwards25519 and T != Ristretto255) @compileError("edwardsGroupOp expects Edwards25519 or Ristretto255");
     switch (op) {
         .add, .sub => {
-            const lp = T.fromBytes(left) catch return error.InvalidPoint;
-            const rp = T.fromBytes(right) catch return error.InvalidPoint;
+            const lp = try decodePoint(T, left);
+            const rp = try decodePoint(T, right);
             const result = switch (op) {
                 .add => lp.add(rp),
                 .sub => switch (T) {
@@ -132,7 +153,7 @@ pub fn edwardsGroupOp(
         .mul => {
             // For multiply, left = scalar (32 bytes), right = point.
             Edwards25519.scalar.rejectNonCanonical(left) catch return error.InvalidScalar;
-            const point = T.fromBytes(right) catch return error.InvalidPoint;
+            const point = try decodePoint(T, right);
             // Identity-allowing: scalar=0 / low-order / identity-result all COMPUTE
             // (never reject), matching canonical `&scalar*&point → Some(...)`.
             const q = scalarMulNoReject(T, point, left);
@@ -168,7 +189,7 @@ pub fn edwardsMsm(
     // a Pippenger multiscalar mult (@prov:syscall.curve-ops). Bytes are identical either way.
     var acc: Edwards25519 = Edwards25519.identityElement;
     for (scalars, points_bytes) |s, pb| {
-        const p = T.fromBytes(pb) catch return error.InvalidPoint;
+        const p = try decodePoint(T, pb);
         acc = acc.add(scalarMulNoReject(T, p, s));
     }
 

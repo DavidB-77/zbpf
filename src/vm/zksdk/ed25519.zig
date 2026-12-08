@@ -15,9 +15,11 @@
 //! Consensus-sensitive behaviour PRESERVED:
 //!   • non-rejecting scalar mult (identity / low-order / unreduced scalars never rejected),
 //!     matching curve25519-dalek `&scalar * &point` and Sig straus (radix-16, no reject).
-//!   • encoded-input decode goes through `fromBytes` (canonical / on-curve validation) and
-//!     propagates the error — `mulMultiRuntime(encoded=true)` returns an error union exactly
-//!     like Sig (NonCanonical / EncodingError).
+//!   • encoded-input decode propagates the error — `mulMultiRuntime(encoded=true)` returns an
+//!     error union exactly like Sig (NonCanonical / EncodingError). Ristretto input decodes
+//!     through std `Ristretto255.fromBytes`; Edwards input decodes through
+//!     `vex_crypto.edwards_decode.decode` (curve25519-dalek `decompress` semantics), never
+//!     through std `Edwards25519.fromBytes`.
 //!
 //! PERF NOTE (follow-up): scalar mult here is plain MSB-first double-and-add; the big
 //! bulletproof U256 MSM is O(points·256) group ops. Correct but unwindowed. A radix-16
@@ -25,6 +27,7 @@
 //! ever needs it — the RESULT is unchanged, so it can be added post-gate without re-validation.
 
 const std = @import("std");
+const edwards_decode = @import("vex_crypto").edwards_decode;
 
 pub const Edwards25519 = std.crypto.ecc.Edwards25519;
 pub const Ristretto255 = std.crypto.ecc.Ristretto255;
@@ -120,7 +123,8 @@ pub fn mulMultiRuntime(
             break :blk if (ristretto)
                 (try Ristretto255.fromBytes(pt)).p
             else
-                try Edwards25519.fromBytes(pt);
+                // dalek-exact Edwards decode (same error name as before).
+                try edwards_decode.decode(pt);
         } else (if (ristretto) pt.p else pt);
         acc = acc.add(scalarMulPoint(ep, s));
     }
