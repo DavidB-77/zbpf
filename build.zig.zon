@@ -6,11 +6,12 @@
     .dependencies = .{
         // Standalone pure-Zig crypto (ed25519 / bn254 / poseidon / secp / hashes).
         // Public as of 2026-07-30: https://github.com/DavidB-77/zolcrypt.
-        // Pinned to current master (ed25519 strict-default + secp256k1 bounds
-        // fixes via PR #1).
+        // Pinned to commit a024a37 (Agave-exact Edwards decode and verifyStrict
+        // canonical R via PR #2, on top of the ed25519 strict-default and
+        // secp256k1 bounds fixes from PR #1).
         .zolcrypt = .{
-            .url = "https://github.com/DavidB-77/zolcrypt/archive/refs/heads/master.tar.gz",
-            .hash = "zolcrypt-0.1.0-YAQxw-jNDwCft5jgFom6nfcf6A-8JhnmVjm1a37ROOcP",
+            .url = "https://github.com/DavidB-77/zolcrypt/archive/a024a3756fd4372091bfe5cc3eea5e64c436765d.tar.gz",
+            .hash = "zolcrypt-0.1.0-YAQxwwOPIQBoZE-Y8BYdl2wwuVm3-WJHu03ApupWpOXs",
         },
     },
     .paths = .{
