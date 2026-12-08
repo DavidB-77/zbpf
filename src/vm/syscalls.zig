@@ -830,7 +830,9 @@ fn solCurveValidatePoint(ic: *InvokeContext, curve_id_raw: u64, point_addr: u64,
         .edwards => {
             ic.consumeCompute(CuCost.curve25519_edwards_validate_point_cost) catch return error.M6_ConsumeOverflow;
             const buffer = try translateType(ic, [32]u8, point_addr);
-            const result: u64 = if (std.meta.isError(crypto_helpers.Edwards25519.fromBytes(buffer.*))) 1 else 0;
+            // Agave validate_edwards = dalek decompress().is_some(); decode with
+            // the dalek-exact decoder in src/crypto/edwards_decode.zig, never the standard library one.
+            const result: u64 = if (vex_crypto.edwards_decode.isOnCurve(buffer.*)) 0 else 1;
             traceExit("sol_curve_validate_point", result);
             return result;
         },
@@ -1597,10 +1599,11 @@ fn createProgramAddressInner(
     var h: [32]u8 = undefined;
     hasher.final(&h);
     // Reject on-curve points: any successful Edwards25519 decompression means
-    // this is a real public key, not a PDA. Use std.crypto.ecc Ed25519.
-    if (std.crypto.ecc.Edwards25519.fromBytes(h)) |_| {
+    // this is a real public key, not a PDA. Agave: `bytes_are_curve_point` =
+    // dalek decompress().is_some(); same rule via the dalek-exact decoder in src/crypto/edwards_decode.zig.
+    if (vex_crypto.edwards_decode.isOnCurve(h)) {
         return error.M6_PdaNotDerivable;
-    } else |_| {}
+    }
     @memcpy(out, &h);
 }
 

@@ -7,6 +7,28 @@ Agave-4.2 CU-parity work carried by that validator (pinned reference:
 `anza-xyz/agave @ 4.2.0-beta.0`). Each release records that provenance
 explicitly.
 
+## Unreleased
+
+### Fixed
+
+- **Edwards25519 point decoding now matches Agave.** The curve25519 syscalls
+  (`sol_curve_validate_point`, `sol_curve_group_op`,
+  `sol_curve_multiscalar_mul`), the program-derived-address on-curve checks in
+  `syscalls.zig` and `cpi.zig`, and the zk-SDK multiscalar path decode every
+  compressed Edwards point with `src/crypto/edwards_decode.zig`, a
+  statement-level port of curve25519-dalek 4.1.3 `CompressedEdwardsY::decompress`.
+  It accepts what Agave accepts: a y that is not canonical, and x = 0 with the
+  sign bit set; it adds no small-order or identity check. The standard library
+  decoder is no longer used for Edwards points because its accept set changes
+  between Zig releases (0.17 rejects x = 0 with the sign bit set). Ristretto
+  decoding is unchanged. Two new test steps, `test-edwards-decode` and
+  `test-curve25519`, run vectors printed by the real Agave crates.
+- **NOTICE** now declares the dalek port and carries the full
+  curve25519-dalek 4.1.3 BSD-3-Clause license text.
+- The ed25519 precompile still runs through the `zolcrypt` dependency; it
+  picks up the same decoder when the dependency pin moves to a `zolcrypt`
+  release that carries it.
+
 ## [0.4.1] — SlotHistory/stake-warmup decode fix, CPI account-cap correction, epoch-stake hook scaffold, public zolcrypt dependency
 
 **Headline:** three targeted ports from the Vexor validator, plus a build fix.

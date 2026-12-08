@@ -24,6 +24,15 @@ pub const secp256k1 = zolcrypt.secp256k1;
 pub const secp256r1 = zolcrypt.secp256r1;
 pub const ed25519 = zolcrypt.ed25519;
 pub const ed25519_precompile = zolcrypt.ed25519_precompile;
+
+/// Edwards25519 point decoding with curve25519-dalek (Agave) semantics, a
+/// statement-level port kept in this package (see NOTICE). The VM's curve25519
+/// syscalls and PDA on-curve checks decode through this, never through
+/// `std.crypto.ecc.Edwards25519.fromBytes`.
+pub const edwards_decode = @import("edwards_decode.zig");
+/// Ground-truth vectors printed by the real dalek / Agave crates; referenced by
+/// tests only.
+pub const edwards_decode_dalek_vectors = @embedFile("edwards_decode_dalek_vectors.txt");
 pub const blake3 = zolcrypt.blake3;
 pub const hash_mod = zolcrypt.hash_mod;
 pub const lthash_mod = zolcrypt.lthash_mod;
