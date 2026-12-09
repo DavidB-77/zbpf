@@ -11,11 +11,11 @@ per-account mutations the instruction produced. It is a value-in/value-out
 library, not a service or a daemon.
 
 It is not a clean-room toy interpreter written to *approximate* Solana's VM.
-It is extracted, module for module, from the sBPF engine inside the live
-[Vexor](#) validator (the independent, Zig-native Solana validator that
-votes on Solana testnet in production), whose execution semantics and
-compute-unit accounting are audited byte-for-byte against
-`anza-xyz/agave @ 4.2.0-beta.0`. The interpreter, the verifier, the ELF
+It was extracted from the sBPF engine in [Vexor](https://github.com/DavidB-77/vexor),
+an independent Zig Solana validator. Vexor is offline during the
+Alpenglow rebuild and is not currently voting. The parity measurements
+for execution semantics and compute-unit accounting used Agave
+`4.2.0-beta.0` as the reference version. The interpreter, the verifier, the ELF
 loader, and the input-region serializer in this repository are the same code
 that engine runs; the CU number `zbpf` reports for a given program/input pair
 is the CU number the validator would report for the same pair.
@@ -83,9 +83,8 @@ CU-parity work carried by the Vexor validator, which closed roughly twenty
 distinct metering divergences (hash-syscall cost, `sol_big_mod_exp` stub
 behavior, per-CPI `INVOKE_UNITS`, heap-cost wiring, loader entry costs, and
 more) against `anza-xyz/agave @ 4.2.0-beta.0`. When `zbpf` reports
-`consumed_cu`, that number is meant to match what the Solana cluster itself
-would charge for the same program and inputs, not a ballpark, not "close
-enough for a fuzzer."
+`consumed_cu`, the parity claim refers to the compute units measured for the same
+program and inputs on that Agave version.
 
 This is proven in-repository, not just asserted: the initial load/verify/run
 known-answer test (`src/test_hello_kat.zig`) asserts `consumed_cu == 105` for the
